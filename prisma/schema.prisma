@@ -977,6 +977,41 @@ model ticket_chat_vistas {
   @@map("ticket_chat_vistas")
 }
 
+// Jos 2026-11-30: Chat de ida y vuelta para autorizaciones DG/DCM. Mismo
+// patrón que ticket_chat pero anclado a `idquote` (equivalente al id de la
+// autorización): si el asesor edita y re-envía la misma solicitud, el
+// idquote se conserva y el chat sigue — solo se congela cuando el DG/DCM
+// aprueba o rechaza (derivado de solicitudCaras.autorizacion_dg/dcm).
+model autorizacion_chat {
+  id             Int      @id @default(autoincrement())
+  idquote        String   @db.VarChar(255)
+  solicitud_id   Int?
+  usuario_id     Int
+  usuario_nombre String   @db.VarChar(255)
+  // true cuando el mensaje lo insertó el back (p.ej. aviso "El asesor
+  // reenvió la autorización con cambios"). El front lo renderiza aparte.
+  es_sistema     Boolean  @default(false)
+  mensaje        String?  @db.Text
+  archivo_url    String?  @db.VarChar(500)
+  archivo_nombre String?  @db.VarChar(255)
+  archivo_tipo   String?  @db.VarChar(255)
+  created_at     DateTime @default(now()) @db.DateTime(0)
+
+  @@index([idquote])
+  @@index([solicitud_id])
+  @@map("autorizacion_chat")
+}
+
+model autorizacion_chat_vistas {
+  id                      Int    @id @default(autoincrement())
+  idquote                 String @db.VarChar(255)
+  usuario_id              Int
+  ultimo_mensaje_leido_id Int?
+
+  @@unique([idquote, usuario_id])
+  @@map("autorizacion_chat_vistas")
+}
+
 model chatbot_logs {
   id          Int       @id @default(autoincrement())
   user_id     Int

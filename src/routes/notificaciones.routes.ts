@@ -1,6 +1,12 @@
 import { Router } from 'express';
 import { notificacionesController } from '../controllers/notificaciones.controller';
 import { preferenciasNotifController } from '../controllers/preferenciasNotif.controller';
+import {
+  getAutorizacionChat,
+  createAutorizacionChatMessage,
+  markAutorizacionChatRead,
+  getAutorizacionChatUnreadCount,
+} from '../controllers/autorizacionChat.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
 
 const router = Router();
@@ -38,6 +44,13 @@ router.post('/autorizacion/eliminacion/:tareaId/rechazar', notificacionesControl
 router.post('/autorizacion/cambio-periodo/:tareaId/aprobar', notificacionesController.aprobarCambioPeriodo.bind(notificacionesController));
 router.post('/autorizacion/cambio-periodo/:tareaId/rechazar', notificacionesController.rechazarCambioPeriodo.bind(notificacionesController));
 router.get('/autorizacion/:idquote/historial', notificacionesController.getHistorialAutorizacion.bind(notificacionesController));
+
+// Chat de Autorización DG/DCM (Jos 2026-11-30, Asana #1220488881277680).
+// Montar ANTES del CRUD con :id para evitar conflictos.
+router.get('/autorizacion/chat/unread-count', getAutorizacionChatUnreadCount);
+router.get('/autorizacion/:idquote/chat', getAutorizacionChat);
+router.post('/autorizacion/:idquote/chat', createAutorizacionChatMessage);
+router.post('/autorizacion/:idquote/chat/read', markAutorizacionChatRead);
 
 // CRUD
 router.get('/', notificacionesController.getAll.bind(notificacionesController));
