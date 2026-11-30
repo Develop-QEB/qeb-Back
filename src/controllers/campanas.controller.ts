@@ -10329,9 +10329,15 @@ export class CampanasController {
       let catorcenaFin = req.query.catorcenaFin ? parseInt(req.query.catorcenaFin as string) : undefined;
       let yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       let yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
+      // Jos 2026-11-30: cuando la Orden de Montaje se abre desde el Gestor de
+      // Artes de una campaña específica, se filtra por esa campaña. Si no viene
+      // el param, se comporta igual que antes (listado global).
+      const campaniaIdFiltro = req.query.campania_id ? parseInt(req.query.campania_id as string) : undefined;
 
-      // Si no se envían filtros de catorcena, usar la catorcena actual como default
-      if (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin) {
+      // Si no se envían filtros de catorcena, usar la catorcena actual como default.
+      // Si viene campania_id no forzamos catorcena — queremos TODOS los circuitos
+      // de esa campaña aunque caigan fuera de la catorcena actual.
+      if (!campaniaIdFiltro && (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin)) {
         const catActual = await prisma.catorcenas.findFirst({
           where: {
             fecha_inicio: { lte: new Date() },
@@ -10355,7 +10361,8 @@ export class CampanasController {
       const ocupacion = ((req.query.ocupacion as string) || 'vendido').toLowerCase();
 
       const cacheKey = CACHE_KEYS.ORDEN_MONTAJE_CAT(JSON.stringify({
-        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion
+        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion,
+        c: campaniaIdFiltro,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -10396,13 +10403,18 @@ export class CampanasController {
       // PASO 2: traer campañas + cotizacion + solicitud + solicitudCaras filtradas
       // por rango de fechas de sc (mismo criterio que la versión anterior) y
       // excluyendo inactiva/Rechazada. Sin JOIN a cliente ni a reservas todavía.
-      const dateScFilter = (inicioFiltro && finFiltro)
+      // Jos 2026-11-30: cuando se filtra por campania_id no aplicamos
+      // dateScFilter — queremos todos los circuitos de la campaña aunque
+      // caigan fuera de la catorcena actual.
+      const dateScFilter = (inicioFiltro && finFiltro && !campaniaIdFiltro)
         ? 'AND sc.inicio_periodo <= ? AND sc.fin_periodo >= ?'
         : '';
       const statusFilter = status ? 'AND cm.status = ?' : '';
+      const campaniaFilter = campaniaIdFiltro ? 'AND cm.id = ?' : '';
       const scParams: (string | number | Date)[] = [];
-      if (inicioFiltro && finFiltro) scParams.push(finFiltro, inicioFiltro);
+      if (inicioFiltro && finFiltro && !campaniaIdFiltro) scParams.push(finFiltro, inicioFiltro);
       if (status) scParams.push(status);
+      if (campaniaIdFiltro) scParams.push(campaniaIdFiltro);
 
       type ScRow = {
         sc_id: number;
@@ -10466,6 +10478,7 @@ export class CampanasController {
           AND (sc.caras > 0 OR sc.bonificacion > 0)
           ${dateScFilter}
           ${statusFilter}
+          ${campaniaFilter}
       `, ...scParams);
 
       if (scRows.length === 0) {
@@ -10845,9 +10858,13 @@ export class CampanasController {
       let catorcenaFin = req.query.catorcenaFin ? parseInt(req.query.catorcenaFin as string) : undefined;
       let yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       let yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
+      // Jos 2026-11-30: filtro opcional por campaña desde el Gestor de Artes.
+      const campaniaIdFiltro = req.query.campania_id ? parseInt(req.query.campania_id as string) : undefined;
 
-      // Si no se envían filtros de catorcena, usar la catorcena actual como default
-      if (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin) {
+      // Si no se envían filtros de catorcena, usar la catorcena actual como default.
+      // Si viene campania_id no forzamos catorcena — queremos todos los circuitos
+      // de esa campaña aunque caigan fuera de la catorcena actual.
+      if (!campaniaIdFiltro && (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin)) {
         const catActual = await prisma.catorcenas.findFirst({
           where: {
             fecha_inicio: { lte: new Date() },
@@ -10868,7 +10885,8 @@ export class CampanasController {
 
       // Caché 2 min (SHORT) — el WebSocket invalida en cambios reales.
       const cacheKey = CACHE_KEYS.ORDEN_MONTAJE_INVIAN(JSON.stringify({
-        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion
+        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion,
+        c: campaniaIdFiltro,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -10908,10 +10926,14 @@ export class CampanasController {
       // Esto reduce el universo antes del query principal y evita que MySQL
       // arranque por `reservas` (~112K filas) que es lo que causa el timeout.
       const campStatusFilter = status ? 'AND cm.status = ?' : '';
-      const campDateFilter = (inicioFiltro && finFiltro) ? 'AND cm.fecha_inicio <= ? AND cm.fecha_fin >= ?' : '';
+      // Jos 2026-11-30: cuando se filtra por campania_id no aplicamos
+      // campDateFilter — queremos todos los circuitos de esa campaña.
+      const campDateFilter = (inicioFiltro && finFiltro && !campaniaIdFiltro) ? 'AND cm.fecha_inicio <= ? AND cm.fecha_fin >= ?' : '';
+      const campIdFilter = campaniaIdFiltro ? 'AND cm.id = ?' : '';
       const campParams: (string | number | Date)[] = [];
       if (status) campParams.push(status);
-      if (inicioFiltro && finFiltro) campParams.push(finFiltro, inicioFiltro);
+      if (inicioFiltro && finFiltro && !campaniaIdFiltro) campParams.push(finFiltro, inicioFiltro);
+      if (campaniaIdFiltro) campParams.push(campaniaIdFiltro);
 
       // Solo campañas cuya propuesta esté Aprobada — INVIAN VP/Digital es vista
       // de campaña activa, no de propuestas en revisión.
@@ -10920,7 +10942,7 @@ export class CampanasController {
         FROM campania cm
         INNER JOIN cotizacion ct ON ct.id = cm.cotizacion_id
         INNER JOIN propuesta pr ON pr.id = ct.id_propuesta AND pr.deleted_at IS NULL
-        WHERE pr.status = 'Aprobada' AND cm.status NOT IN ('inactiva', 'Rechazada') ${campStatusFilter} ${campDateFilter}
+        WHERE pr.status = 'Aprobada' AND cm.status NOT IN ('inactiva', 'Rechazada') ${campStatusFilter} ${campDateFilter} ${campIdFilter}
       `, ...campParams);
 
       if (campsRows.length === 0) {
