@@ -7144,9 +7144,11 @@ export class CampanasController {
       fechaFinFinal.setDate(fechaFinFinal.getDate() + 7);
       let estatusFinal = 'Pendiente';
 
-      // Para Revision de artes, Impresión, Re-impresión y Programación, estatus siempre es Activo.
-      // Acepta 'Revisión de artes' (con tilde, como manda el front) y 'Revision de artes'.
-      if (tipo === 'Revision de artes' || tipo === 'Revisión de artes' || tipo === 'Impresión' || tipo === 'Re-impresión' || tipo === 'Programación') {
+      // Jos 2026-11-30: Revisión de artes del Gestor ahora nace 'Pendiente'
+      // (como en PC/RA) para unificar los 3 flujos. Impresión/Re-impresión/
+      // Programación siguen naciendo 'Activo' porque son flujos "ya en curso",
+      // no "por atender".
+      if (tipo === 'Impresión' || tipo === 'Re-impresión' || tipo === 'Programación') {
         estatusFinal = 'Activo';
       }
 
