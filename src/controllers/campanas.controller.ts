@@ -7871,10 +7871,14 @@ export class CampanasController {
       });
 
       // Hook Prueba de Color: si la tarea es 'Seguimiento Prueba de color' y
-      // acaba de pasar a Finalizada, la prueba asociada pasa a aprobada.
+      // acaba de pasar a estado terminal, la prueba asociada pasa a aprobada.
       // Feedback Jos 2026-09-25.
+      // Jos 2026-11-30: terminal unificado 'Atendido' en los 3 flujos de
+      // revisión de artes (Gestor + PC + RA). Dejamos 'Finalizada' por
+      // retrocompat: tareas viejas que todavía existen con ese valor deben
+      // seguir triggereando el hook si el front las re-marca.
       if (
-        estatus === 'Finalizada' &&
+        (estatus === 'Atendido' || estatus === 'Finalizada') &&
         tarea.tipo === 'Seguimiento Prueba de color' &&
         userId
       ) {

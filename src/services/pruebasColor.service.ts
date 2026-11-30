@@ -620,7 +620,10 @@ export async function reenviarPruebasBatch(input: {
       const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
       await prisma.tareas.updateMany({
         where: { id: { in: cerrar.map(t => t.id) } },
-        data: { estatus: 'Finalizada', fecha_fin: now },
+        // Jos 2026-11-30: unificar estatus terminal de tareas de revisión
+        // de artes (Gestor + PC + RA) a 'Atendido' — antes esta línea cerraba
+        // Corrección batch con 'Finalizada' mientras Gestor usaba 'Atendido'.
+        data: { estatus: 'Atendido', fecha_fin: now },
       });
     }
   } catch (e) {
@@ -1397,14 +1400,17 @@ async function crearTareaRechazoAgrupada(
   });
 }
 
-// Cierra (marca como Finalizada) la tarea abierta ligada a una prueba
+// Cierra (marca como Atendido) la tarea abierta ligada a una prueba
 // de color específica. Usa el campo `contenido` (JSON) para localizarla
 // por pruebaColorId. Idempotente.
+// Jos 2026-11-30: terminal unificado a 'Atendido' en los 3 flujos de
+// revisión de artes. El filtro de "abiertas" NO incluye 'Atendido' (si ya
+// está cerrada, nada que hacer).
 async function cerrarTareaAsociada(pruebaId: number, tipo: string, actorNombre: string) {
   const tareas = await prisma.tareas.findMany({
     where: {
       tipo,
-      estatus: { in: ['Pendiente', 'En proceso', 'En Proceso', 'Atendido'] },
+      estatus: { in: ['Pendiente', 'En proceso', 'En Proceso', 'Activo'] },
     },
     select: { id: true, contenido: true },
   });
@@ -1423,7 +1429,7 @@ async function cerrarTareaAsociada(pruebaId: number, tipo: string, actorNombre: 
   await prisma.tareas.updateMany({
     where: { id: { in: objetivo.map(t => t.id) } },
     data: {
-      estatus: 'Finalizada',
+      estatus: 'Atendido',
       fecha_fin: new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })),
     },
   });
@@ -1764,9 +1770,10 @@ export async function resolverTareaAsociada(input: {
   }
 
   if (accion === 'finalizar' && tarea.tipo === 'Seguimiento Prueba de color') {
+    // Jos 2026-11-30: terminal unificado 'Atendido' (antes 'Finalizada').
     await prisma.tareas.update({
       where: { id: tareaId },
-      data: { estatus: 'Finalizada', fecha_fin: now },
+      data: { estatus: 'Atendido', fecha_fin: now },
     });
     // Hook: pasa la prueba a aprobada.
     await onFinalizarTareaSeguimiento(
@@ -1774,7 +1781,7 @@ export async function resolverTareaAsociada(input: {
       userId,
       userNombre,
     );
-    return { tareaId, nuevoEstatus: 'Finalizada' };
+    return { tareaId, nuevoEstatus: 'Atendido' };
   }
 
   throw new Error(`Acción '${accion}' inválida para tarea tipo '${tarea.tipo}'`);
