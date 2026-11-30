@@ -248,6 +248,17 @@ export function initializeSocket(httpServer: HttpServer): SocketServer {
       console.log(`[Socket] ${socket.id} se unió a ticket-chat-${ticketId}`);
     });
 
+    // Chat de autorizaciones DG/DCM rooms (Jos 2026-11-30, Asana #1220488881277680)
+    socket.on('join-autorizacion-chat', (idquote: string) => {
+      socket.join(`autorizacion-chat-${idquote}`);
+      console.log(`[Socket] ${socket.id} se unió a autorizacion-chat-${idquote}`);
+    });
+
+    socket.on('leave-autorizacion-chat', (idquote: string) => {
+      socket.leave(`autorizacion-chat-${idquote}`);
+      console.log(`[Socket] ${socket.id} salió de autorizacion-chat-${idquote}`);
+    });
+
     socket.on('leave-ticket-chat', (ticketId: number) => {
       socket.leave(`ticket-chat-${ticketId}`);
       console.log(`[Socket] ${socket.id} salió de ticket-chat-${ticketId}`);
@@ -358,6 +369,9 @@ export const SOCKET_EVENTS = {
   TICKET_MENSAJE_NUEVO: 'ticket:mensaje:nuevo',
   TICKET_STATUS_CHANGED: 'ticket:status:changed',
   TICKET_CHAT_NUEVO: 'ticket:chat:nuevo',
+
+  // Chat de Autorizaciones DG/DCM (Jos 2026-11-30, Asana #1220488881277680)
+  AUTORIZACION_CHAT_NUEVO: 'autorizacion:chat:nuevo',
 
   // Historial de Acciones
   HISTORIAL_NUEVA: 'historial:nueva',
