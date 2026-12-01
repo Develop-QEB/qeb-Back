@@ -1322,6 +1322,9 @@ async function crearTareaSeguimiento(
 // Jos 2026-11-27: crea UNA sola tarea Seguimiento para N pruebas aprobadas
 // en el mismo batch. El contenido lleva `pruebaColorIds` (array) para que
 // el front pueda renderizar la lista de artes a atender.
+// Jos 2026-12-01 (Fase 5): acepta `carpetaId` opcional — cuando las pruebas
+// vienen del modelo multi-carpeta, el contenido guarda la carpeta + nombre
+// articulo + enlace cliente (readonly) + enlace interno (editable Diseño).
 async function crearTareaSeguimientoAgrupada(
   pruebas: Array<{
     id: number; propuesta_id: number; sc_id: number; version: number;
@@ -1330,9 +1333,12 @@ async function crearTareaSeguimientoAgrupada(
   }>,
   actorNombre: string,
   resoluciones: Record<string, unknown>,
+  carpetaId?: number | null,
 ) {
-  // Caso borde: 1 prueba → degenera al flujo legacy para reutilizar UI.
-  if (pruebas.length === 1) {
+  // Caso borde: 1 prueba Y sin carpeta → degenera al flujo legacy. Si tiene
+  // carpeta, mantenemos el formato agrupado para que el front renderice la
+  // vista por carpeta aunque sea 1 arte solo.
+  if (pruebas.length === 1 && !carpetaId) {
     const p = pruebas[0];
     const r = (resoluciones[String(p.id)] as Record<string, unknown> | undefined) || undefined;
     return crearTareaSeguimiento(p as any, actorNombre, {
@@ -1345,6 +1351,21 @@ async function crearTareaSeguimientoAgrupada(
   const ref = pruebas[0];
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now); fechaFin.setDate(fechaFin.getDate() + 5);
+
+  // Resolver datos de la carpeta (nombre articulo + enlaces) cuando exista.
+  let carpetaInfo: {
+    id: number;
+    nombre_articulo: string;
+    enlace_cliente: string | null;
+    enlace_interno: string | null;
+  } | null = null;
+  if (carpetaId) {
+    const c = await prisma.prueba_color_carpeta.findFirst({
+      where: { id: carpetaId, deleted_at: null },
+      select: { id: true, nombre_articulo: true, enlace_cliente: true, enlace_interno: true },
+    });
+    if (c) carpetaInfo = c;
+  }
 
   const detallePorPrueba = pruebas.map(p => {
     const r = (resoluciones[String(p.id)] as Record<string, unknown> | undefined) || {};
@@ -1360,8 +1381,12 @@ async function crearTareaSeguimientoAgrupada(
     };
   });
 
+  const tituloCarpeta = carpetaInfo ? ` [${carpetaInfo.nombre_articulo}]` : '';
+  const descripcionCarpeta = carpetaInfo
+    ? ` Carpeta: ${carpetaInfo.nombre_articulo}.`
+    : '';
   const descripcion = [
-    `${actorNombre} aprobó ${pruebas.length} artes de la propuesta #${ref.propuesta_id}.`,
+    `${actorNombre} aprobó ${pruebas.length} arte${pruebas.length === 1 ? '' : 's'} de la propuesta #${ref.propuesta_id}.${descripcionCarpeta}`,
     `Artes: ${pruebas.map(p => `v${p.version} (${p.nombre_arte || 'sin nombre'})`).join(', ')}.`,
     'Gestiona el envío al proveedor y finaliza esta tarea cuando las pruebas estén aprobadas.',
   ].join(' ');
@@ -1369,7 +1394,7 @@ async function crearTareaSeguimientoAgrupada(
   await prisma.tareas.create({
     data: {
       tipo: 'Seguimiento Prueba de color',
-      titulo: `Seguimiento de ${pruebas.length} artes aprobados - Propuesta #${ref.propuesta_id}`,
+      titulo: `Seguimiento de ${pruebas.length} arte${pruebas.length === 1 ? '' : 's'} aprobado${pruebas.length === 1 ? '' : 's'} - Propuesta #${ref.propuesta_id}${tituloCarpeta}`,
       descripcion,
       estatus: 'Pendiente',
       id_responsable: ref.created_by,
@@ -1387,6 +1412,12 @@ async function crearTareaSeguimientoAgrupada(
         origen: 'prueba_color_seguimiento',
         esBatch: true,
         artes: detallePorPrueba,
+        ...(carpetaInfo ? {
+          carpetaId: carpetaInfo.id,
+          carpetaNombre: carpetaInfo.nombre_articulo,
+          enlaceCliente: carpetaInfo.enlace_cliente,
+          enlaceInterno: carpetaInfo.enlace_interno,
+        } : {}),
       }),
       fecha_inicio: now,
       fecha_fin: fechaFin,
@@ -1397,6 +1428,9 @@ async function crearTareaSeguimientoAgrupada(
 // Jos 2026-11-27: crea UNA sola tarea Prueba de Color (aviso de rechazo)
 // para N pruebas rechazadas en el mismo batch. El front renderiza la lista
 // de artes con su motivo y botón "Subir nueva versión" por cada uno.
+// Jos 2026-12-01 (Fase 5): acepta carpetaId opcional — cuando las pruebas
+// vienen de modelo multi-carpeta, el contenido incluye los datos de la
+// carpeta (nombre + enlaces) para que el modal de Corrección los pinte.
 async function crearTareaRechazoAgrupada(
   pruebas: Array<{
     id: number; propuesta_id: number; sc_id: number; version: number;
@@ -1406,9 +1440,10 @@ async function crearTareaRechazoAgrupada(
   actorNombre: string,
   actorId: number,
   resoluciones: Record<string, unknown>,
+  carpetaId?: number | null,
 ) {
-  // Caso borde: 1 prueba → degenera al flujo legacy (notificarActualizacionEstatus).
-  if (pruebas.length === 1) {
+  // Caso borde: 1 prueba Y sin carpeta → degenera al flujo legacy (notificarActualizacionEstatus).
+  if (pruebas.length === 1 && !carpetaId) {
     const p = pruebas[0];
     const r = (resoluciones[String(p.id)] as Record<string, unknown> | undefined) || undefined;
     return notificarActualizacionEstatus({
@@ -1426,6 +1461,23 @@ async function crearTareaRechazoAgrupada(
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now); fechaFin.setDate(fechaFin.getDate() + 7);
 
+  // Resolver datos de la carpeta (nombre articulo + enlace cliente) para
+  // incluirlos en el contenido de la tarea Corrección. El enlace interno NO
+  // aplica aún porque Diseño pudo no haberlo capturado si rechazó todo.
+  let carpetaInfo: {
+    id: number;
+    nombre_articulo: string;
+    enlace_cliente: string | null;
+    enlace_interno: string | null;
+  } | null = null;
+  if (carpetaId) {
+    const c = await prisma.prueba_color_carpeta.findFirst({
+      where: { id: carpetaId, deleted_at: null },
+      select: { id: true, nombre_articulo: true, enlace_cliente: true, enlace_interno: true },
+    });
+    if (c) carpetaInfo = c;
+  }
+
   const detallePorPrueba = pruebas.map(p => {
     const r = (resoluciones[String(p.id)] as Record<string, unknown> | undefined) || {};
     return {
@@ -1440,18 +1492,20 @@ async function crearTareaRechazoAgrupada(
     };
   });
 
+  const tituloCarpeta = carpetaInfo ? ` [${carpetaInfo.nombre_articulo}]` : '';
+  const descripcionCarpeta = carpetaInfo
+    ? ` Carpeta: ${carpetaInfo.nombre_articulo}.`
+    : '';
   const descripcion = [
-    `${actorNombre} rechazó ${pruebas.length} artes de la propuesta #${ref.propuesta_id}.`,
+    `${actorNombre} rechazó ${pruebas.length} arte${pruebas.length === 1 ? '' : 's'} de la propuesta #${ref.propuesta_id}.${descripcionCarpeta}`,
     `Artes: ${pruebas.map(p => `v${p.version} (${p.nombre_arte || 'sin nombre'})`).join(', ')}.`,
     'Abre la tarea para revisar motivos y subir una nueva versión de cada arte.',
   ].join(' ');
 
   await prisma.tareas.create({
     data: {
-      // Jos 2026-11-27: tareas de RECHAZO van como 'Corrección' (tipo que
-      // ya existía) para no confundir con las informativas de 'Prueba de Color'.
       tipo: 'Corrección',
-      titulo: `Corrección de ${pruebas.length} artes - Propuesta #${ref.propuesta_id} (subir nueva versión)`,
+      titulo: `Corrección de ${pruebas.length} arte${pruebas.length === 1 ? '' : 's'} - Propuesta #${ref.propuesta_id}${tituloCarpeta} (subir nueva versión)`,
       descripcion,
       estatus: 'Pendiente',
       id_responsable: ref.created_by,
@@ -1468,6 +1522,12 @@ async function crearTareaRechazoAgrupada(
         requiereNuevaVersion: true,
         esBatch: true,
         artes: detallePorPrueba,
+        ...(carpetaInfo ? {
+          carpetaId: carpetaInfo.id,
+          carpetaNombre: carpetaInfo.nombre_articulo,
+          enlaceCliente: carpetaInfo.enlace_cliente,
+          enlaceInterno: carpetaInfo.enlace_interno,
+        } : {}),
       }),
       fecha_inicio: now,
       fecha_fin: fechaFin,
@@ -1738,21 +1798,40 @@ export async function resolverTareaAsociada(input: {
     }
 
     // Jos 2026-11-27: crear las tareas AGRUPADAS por resolución.
-    // - Todas aprobadas → 1 Seguimiento con los N artes.
-    // - Todas rechazadas → 1 aviso Prueba de Color con los N artes.
-    // - Mix → 1 Seguimiento (aprobadas) + 1 aviso (rechazadas).
+    // Jos 2026-12-01 (Fase 5): si las pruebas pertenecen al modelo
+    // multi-carpeta (carpeta_id != null), creamos 1 tarea Seguimiento y 1
+    // tarea Corrección POR CARPETA (en vez de una sola super-tarea con todo
+    // mezclado). Cada tarea lleva carpetaId en contenido para que el front
+    // muestre el nombre del artículo + enlaces (cliente readonly, interno
+    // visible). Para pruebas legacy sin carpeta_id, queda igual que antes.
     const aprobadas = pruebas.filter(p => p.estatus === 'arte_aprobado' || p.estatus === 'aprobada');
     const rechazadas = pruebas.filter(p => p.estatus === 'rechazada');
-    if (aprobadas.length > 0) {
+
+    const aprobadasPorCarpeta = new Map<number | null, typeof aprobadas>();
+    for (const p of aprobadas) {
+      const k = p.carpeta_id ?? null;
+      const arr = aprobadasPorCarpeta.get(k) || [];
+      arr.push(p);
+      aprobadasPorCarpeta.set(k, arr);
+    }
+    for (const [carpetaId, grupo] of aprobadasPorCarpeta.entries()) {
       try {
-        await crearTareaSeguimientoAgrupada(aprobadas, userNombre, resoluciones);
+        await crearTareaSeguimientoAgrupada(grupo, userNombre, resoluciones, carpetaId);
       } catch (e) {
         console.error('[pruebasColor.resolverEnBatch] Seguimiento agrupado falló:', e);
       }
     }
-    if (rechazadas.length > 0) {
+
+    const rechazadasPorCarpeta = new Map<number | null, typeof rechazadas>();
+    for (const p of rechazadas) {
+      const k = p.carpeta_id ?? null;
+      const arr = rechazadasPorCarpeta.get(k) || [];
+      arr.push(p);
+      rechazadasPorCarpeta.set(k, arr);
+    }
+    for (const [carpetaId, grupo] of rechazadasPorCarpeta.entries()) {
       try {
-        await crearTareaRechazoAgrupada(rechazadas, userNombre, userId, resoluciones);
+        await crearTareaRechazoAgrupada(grupo, userNombre, userId, resoluciones, carpetaId);
       } catch (e) {
         console.error('[pruebasColor.resolverEnBatch] Rechazo agrupado falló:', e);
       }
