@@ -5,7 +5,9 @@ import {
   crearBatch,
   crearSolicitudCarpetas,
   listarCarpetas,
+  listarCarpetasDeTarea,
   actualizarEnlaceCliente,
+  actualizarEnlaceInterno,
   listar,
   actualizarEstatus,
   eliminar,
@@ -31,7 +33,9 @@ router.post('/batch', crearBatch);
 // Crea UNA tarea de revision para toda la solicitud. #1216760439486661
 router.post('/solicitud-carpetas', crearSolicitudCarpetas);
 router.get('/carpetas', listarCarpetas);
+router.get('/carpetas/por-tarea/:tareaId', listarCarpetasDeTarea);
 router.patch('/carpetas/:id/enlace-cliente', actualizarEnlaceCliente);
+router.patch('/carpetas/:id/enlace-interno', actualizarEnlaceInterno);
 router.patch('/:id/estatus', actualizarEstatus);
 router.delete('/:id', eliminar);
 
