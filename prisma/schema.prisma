@@ -390,6 +390,13 @@ model pruebas_color {
   // (pre-batch) hasta que un backfill las puebla. Se actualiza al crear la
   // tarea individual, al crear batch y al reenviar (nueva tarea).
   tarea_revision_id Int?
+  // Jos 2026-12-01: FK a prueba_color_carpeta. Null = prueba legacy pre-carpeta
+  // (modelo viejo: 1 prueba por circuito). Con valor: la prueba pertenece a una
+  // carpeta/clasificación por artículo único (modelo nuevo: N circuitos del
+  // mismo artículo -> 1 carpeta con M artes dentro). El back distingue por este
+  // campo si la UI debe tratarla como carpeta (vista de "clasificaciones") o
+  // como prueba individual (legacy).
+  carpeta_id        Int?
   created_by        Int
   created_by_nombre String    @db.VarChar(255)
   created_at        DateTime  @default(now()) @db.DateTime(0)
@@ -403,6 +410,71 @@ model pruebas_color {
   @@index([estatus])
   @@index([tipo, propuesta_id], map: "idx_tipo_propuesta")
   @@index([tarea_revision_id], map: "idx_pc_tarea_revision")
+  @@index([carpeta_id], map: "idx_pc_carpeta")
+}
+
+// Jos 2026-12-01: "Carpeta" / clasificación de pruebas de color + revisiones
+// anticipadas. Agrupa pruebas por artículo único (nombre_articulo). Una
+// solicitud madre puede tener N carpetas (el asesor selecciona varios
+// artículos a la vez en el modal); todas las carpetas de la misma solicitud
+// comparten el mismo tarea_revision_id — UNA sola tarea de revisión agrupa
+// todas las carpetas + todos sus artes. Reemplaza el modelo viejo donde cada
+// circuito-arte era una fila suelta de pruebas_color. Pruebas viejas (sin
+// carpeta_id) siguen funcionando como estaban (retrocompatibilidad total).
+model prueba_color_carpeta {
+  id                 Int       @id @default(autoincrement())
+  propuesta_id       Int
+  // prueba_color | revision_anticipada (mismo valor que pruebas_color.tipo
+  // de sus artes). Lo repetimos aquí para query simple sin join.
+  tipo               String    @default("prueba_color") @db.VarChar(25)
+  // Nombre del artículo único que define la carpeta (ej. "RTP1COBCVMX" o
+  // "Parabús CDMX Ruta 1"). Las pruebas con el mismo nombre_arte van juntas
+  // en una sola carpeta aunque sean de varios circuitos (misma plaza, mismo
+  // formato, distintas catorcenas).
+  nombre_articulo    String    @db.VarChar(255)
+  // Enlace que pone el asesor al crear la solicitud. Editable desde la tarea
+  // de revisión. Visible SOLO en revisión + correcciones + aprobaciones;
+  // nunca se propaga al flujo de impresión/recepción.
+  enlace_cliente     String?   @db.VarChar(1000)
+  // Enlace que pone Diseño al aprobar/rechazar masivamente la carpeta.
+  // Este es el ÚNICO enlace que se propaga a las tareas de impresión y
+  // recepción (reemplaza el "enlace del arte" individual del modelo viejo).
+  enlace_interno     String?   @db.VarChar(1000)
+  // Agrupa varias carpetas creadas en el MISMO envío (1 UUID por "solicitud
+  // multi-carpeta"). Permite reconstruir la solicitud madre cuando el asesor
+  // selecciona varios artículos únicos y el back crea N carpetas + 1 tarea.
+  solicitud_batch_id String?   @db.VarChar(64)
+  // UNA tarea de revisión agrupa TODAS las carpetas de la misma solicitud.
+  // Se copia en cada carpeta por conveniencia de query. Al crear/reenviar se
+  // actualiza en todas las carpetas del batch.
+  tarea_revision_id  Int?
+  // Estatus derivado de los artes dentro: 'pendiente' | 'aprobada' |
+  // 'rechazada' | 'mixto' (algunos aprobados, algunos rechazados).
+  estatus            String    @default("pendiente") @db.VarChar(25)
+  created_by         Int
+  created_by_nombre  String    @db.VarChar(255)
+  created_at         DateTime  @default(now()) @db.DateTime(0)
+  updated_at         DateTime  @default(now()) @updatedAt @db.DateTime(0)
+  deleted_at         DateTime? @db.DateTime(0)
+
+  @@index([propuesta_id, tipo])
+  @@index([tarea_revision_id])
+  @@index([solicitud_batch_id])
+}
+
+// Jos 2026-12-01: circuitos (solicitudCaras.id) que pertenecen a cada
+// carpeta. M:N explícito — una carpeta tiene N circuitos (todos del mismo
+// artículo único, en distintas catorcenas); un circuito pertenece a UNA sola
+// carpeta por solicitud. Los artes de la carpeta (pruebas_color.carpeta_id)
+// aplican a TODOS los circuitos de la carpeta (no uno por uno como antes).
+model prueba_color_carpeta_circuito {
+  id         Int      @id @default(autoincrement())
+  carpeta_id Int
+  sc_id      Int
+  created_at DateTime @default(now()) @db.DateTime(0)
+
+  @@unique([carpeta_id, sc_id])
+  @@index([sc_id])
 }
 
 // Filtro Autorizacion "Quitar Posteo" — comercial pide desposteo de un APS
