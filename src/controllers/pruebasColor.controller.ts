@@ -3,6 +3,9 @@ import { AuthRequest } from '../types';
 import {
   crearPruebaColor,
   crearPruebaColorBatch,
+  crearPruebaColorSolicitudCarpetas,
+  listarCarpetasPorPropuesta,
+  actualizarEnlaceClienteCarpeta,
   actualizarEstatusPruebaColor,
   listarPruebasColor,
   eliminarPruebaColor,
@@ -408,6 +411,139 @@ export async function reenviarBatch(req: AuthRequest, res: Response): Promise<vo
     res.json({ success: true, data: result });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Error al reenviar pruebas en lote';
+    res.status(400).json({ success: false, error: message });
+  }
+}
+
+// ─── Fase 3: solicitud con carpetas ────────────────────────────────────
+// Jos 2026-12-01 (Asana #1216760439486661). El asesor seleccionó N circuitos
+// de M artículos únicos; el front los agrupó en M carpetas (una por artículo)
+// y envía artes + enlace cliente POR CARPETA. Reemplaza al batch legacy para
+// nuevas solicitudes; batch legacy sigue funcionando para compat.
+export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const rol = req.user?.rol;
+    const userId = req.user?.userId;
+    const userNombre = req.user?.nombre || 'Usuario';
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+    if (!puedeCrearPruebaColor(rol)) {
+      res.status(403).json({ success: false, error: 'Solo analistas y administradores pueden solicitar revisiones' });
+      return;
+    }
+
+    const { propuesta_id, tipo, notas, carpetas } = req.body as {
+      propuesta_id?: number | string;
+      tipo?: string;
+      notas?: string | null;
+      carpetas?: Array<{
+        nombre_articulo?: string;
+        sc_ids?: Array<number | string>;
+        enlace_cliente?: string | null;
+        artes?: Array<{
+          archivo?: string;
+          archivo_data?: string | null;
+          nombre_arte?: string;
+        }>;
+      }>;
+    };
+
+    const propuestaId = Number(propuesta_id);
+    if (!Number.isFinite(propuestaId) || propuestaId <= 0) {
+      res.status(400).json({ success: false, error: 'propuesta_id requerido' });
+      return;
+    }
+    if (!Array.isArray(carpetas) || carpetas.length === 0) {
+      res.status(400).json({ success: false, error: 'carpetas[] requerido con al menos 1 carpeta' });
+      return;
+    }
+
+    const tipoFinal: TipoPrueba = tipo && esTipoPruebaValido(tipo) ? tipo : 'prueba_color';
+
+    const carpetasLimpias = carpetas.map((c, i) => {
+      const nombre = typeof c.nombre_articulo === 'string' ? c.nombre_articulo.trim() : '';
+      if (!nombre) throw new Error(`carpetas[${i}].nombre_articulo requerido`);
+      const scIds = Array.isArray(c.sc_ids)
+        ? c.sc_ids.map(n => Number(n)).filter(n => Number.isFinite(n) && n > 0)
+        : [];
+      if (scIds.length === 0) throw new Error(`carpetas[${i}].sc_ids requerido con al menos 1 circuito`);
+      const artes = Array.isArray(c.artes) ? c.artes : [];
+      if (artes.length === 0) throw new Error(`carpetas[${i}].artes requerido con al menos 1 arte`);
+      const artesLimpios = artes.map((a, j) => {
+        const archivo = typeof a.archivo === 'string' ? a.archivo.trim() : '';
+        if (!archivo) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
+        const nombreArte = typeof a.nombre_arte === 'string' ? a.nombre_arte.trim() : '';
+        if (!nombreArte) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
+        return { archivo, archivo_data: a.archivo_data || null, nombre_arte: nombreArte };
+      });
+      const enlace = typeof c.enlace_cliente === 'string' ? c.enlace_cliente.trim() : '';
+      return {
+        nombre_articulo: nombre,
+        sc_ids: scIds,
+        enlace_cliente: enlace || null,
+        artes: artesLimpios,
+      };
+    });
+
+    const data = await crearPruebaColorSolicitudCarpetas({
+      propuestaId,
+      tipo: tipoFinal,
+      notas: typeof notas === 'string' ? notas : null,
+      createdBy: userId,
+      createdByNombre: userNombre,
+      carpetas: carpetasLimpias,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (error) {
+    console.error('Error crear solicitud con carpetas:', error);
+    const message = error instanceof Error ? error.message : 'Error al crear solicitud';
+    res.status(400).json({ success: false, error: message });
+  }
+}
+
+export async function listarCarpetas(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+
+    const propuestaId = Number(req.query.propuesta_id);
+    if (!Number.isFinite(propuestaId) || propuestaId <= 0) {
+      res.status(400).json({ success: false, error: 'propuesta_id requerido' });
+      return;
+    }
+    const tipoRaw = typeof req.query.tipo === 'string' ? req.query.tipo : undefined;
+    const tipo: TipoPrueba | undefined = tipoRaw && esTipoPruebaValido(tipoRaw) ? tipoRaw : undefined;
+
+    const data = await listarCarpetasPorPropuesta(propuestaId, tipo);
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error listar carpetas:', error);
+    const message = error instanceof Error ? error.message : 'Error al listar carpetas';
+    res.status(500).json({ success: false, error: message });
+  }
+}
+
+export async function actualizarEnlaceCliente(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const userId = req.user?.userId;
+    const rol = req.user?.rol;
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+
+    const carpetaId = Number(req.params.id);
+    if (!Number.isFinite(carpetaId) || carpetaId <= 0) {
+      res.status(400).json({ success: false, error: 'id de carpeta inválido' });
+      return;
+    }
+    const { enlace_cliente } = req.body as { enlace_cliente?: string | null };
+    const upd = await actualizarEnlaceClienteCarpeta({
+      carpetaId,
+      enlaceCliente: typeof enlace_cliente === 'string' ? enlace_cliente : null,
+      userId,
+      rol,
+    });
+    res.json({ success: true, data: upd });
+  } catch (error) {
+    console.error('Error actualizar enlace cliente carpeta:', error);
+    const message = error instanceof Error ? error.message : 'Error al actualizar enlace cliente';
     res.status(400).json({ success: false, error: message });
   }
 }
