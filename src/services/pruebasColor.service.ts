@@ -2455,3 +2455,99 @@ export async function actualizarEnlaceClienteCarpeta(input: {
   });
   return upd;
 }
+
+// Jos 2026-12-01 (Fase 4): actualizar enlace interno de una carpeta. Lo pone
+// Diseño al aprobar/rechazar masivamente la carpeta. Es el ÚNICO enlace que
+// se propaga a las tareas de impresion/recepcion (el enlace_cliente queda
+// atras en la fase de revision).
+export async function actualizarEnlaceInternoCarpeta(input: {
+  carpetaId: number;
+  enlaceInterno: string | null;
+  userId: number;
+  rol: string | null | undefined;
+}): Promise<{ id: number; enlace_interno: string | null }> {
+  if (!puedeRevisarPruebaColor(input.rol)) {
+    throw new Error('Solo Diseño puede editar el enlace interno');
+  }
+  const carpeta = await prisma.prueba_color_carpeta.findFirst({
+    where: { id: input.carpetaId, deleted_at: null },
+    select: { id: true, enlace_interno: true },
+  });
+  if (!carpeta) throw new Error('Carpeta no encontrada');
+
+  const clean = input.enlaceInterno == null ? null : String(input.enlaceInterno).trim() || null;
+  const upd = await prisma.prueba_color_carpeta.update({
+    where: { id: input.carpetaId },
+    data: { enlace_interno: clean },
+    select: { id: true, enlace_interno: true },
+  });
+  return upd;
+}
+
+// Jos 2026-12-01 (Fase 4): obtener las carpetas de una tarea de revisión
+// multi-carpeta, con sus artes + circuitos resueltos. El modal de atención
+// lo consume para agrupar la vista por carpeta.
+export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
+  id: number;
+  nombre_articulo: string;
+  tipo: string;
+  enlace_cliente: string | null;
+  enlace_interno: string | null;
+  solicitud_batch_id: string | null;
+  tarea_revision_id: number | null;
+  estatus: string;
+  sc_ids: number[];
+  pruebas: Array<{ id: number; archivo: string; nombre_arte: string | null; estatus: string; version: number }>;
+}>> {
+  const carpetas = await prisma.prueba_color_carpeta.findMany({
+    where: { tarea_revision_id: tareaId, deleted_at: null },
+    orderBy: { id: 'asc' },
+  });
+  if (carpetas.length === 0) return [];
+
+  const carpetaIds = carpetas.map(c => c.id);
+  const [circuitos, pruebas] = await Promise.all([
+    prisma.prueba_color_carpeta_circuito.findMany({
+      where: { carpeta_id: { in: carpetaIds } },
+      select: { carpeta_id: true, sc_id: true },
+    }),
+    prisma.pruebas_color.findMany({
+      where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
+      orderBy: { version: 'asc' },
+      select: { id: true, carpeta_id: true, archivo: true, nombre_arte: true, estatus: true, version: true },
+    }),
+  ]);
+
+  const scPorCarpeta = new Map<number, number[]>();
+  for (const r of circuitos) {
+    const arr = scPorCarpeta.get(r.carpeta_id) || [];
+    arr.push(r.sc_id);
+    scPorCarpeta.set(r.carpeta_id, arr);
+  }
+  const pruebasPorCarpeta = new Map<number, typeof pruebas>();
+  for (const p of pruebas) {
+    if (p.carpeta_id == null) continue;
+    const arr = pruebasPorCarpeta.get(p.carpeta_id) || [];
+    arr.push(p);
+    pruebasPorCarpeta.set(p.carpeta_id, arr);
+  }
+
+  return carpetas.map(c => ({
+    id: c.id,
+    nombre_articulo: c.nombre_articulo,
+    tipo: c.tipo,
+    enlace_cliente: c.enlace_cliente,
+    enlace_interno: c.enlace_interno,
+    solicitud_batch_id: c.solicitud_batch_id,
+    tarea_revision_id: c.tarea_revision_id,
+    estatus: c.estatus,
+    sc_ids: scPorCarpeta.get(c.id) || [],
+    pruebas: (pruebasPorCarpeta.get(c.id) || []).map(p => ({
+      id: p.id,
+      archivo: p.archivo,
+      nombre_arte: p.nombre_arte,
+      estatus: p.estatus,
+      version: p.version,
+    })),
+  }));
+}
