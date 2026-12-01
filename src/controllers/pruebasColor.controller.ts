@@ -5,7 +5,9 @@ import {
   crearPruebaColorBatch,
   crearPruebaColorSolicitudCarpetas,
   listarCarpetasPorPropuesta,
+  listarCarpetasPorTarea,
   actualizarEnlaceClienteCarpeta,
+  actualizarEnlaceInternoCarpeta,
   actualizarEstatusPruebaColor,
   listarPruebasColor,
   eliminarPruebaColor,
@@ -545,5 +547,54 @@ export async function actualizarEnlaceCliente(req: AuthRequest, res: Response): 
     console.error('Error actualizar enlace cliente carpeta:', error);
     const message = error instanceof Error ? error.message : 'Error al actualizar enlace cliente';
     res.status(400).json({ success: false, error: message });
+  }
+}
+
+// Jos 2026-12-01 (Fase 4): enlace interno (lo pone Diseño al aprobar/rechazar
+// masivamente la carpeta). Único enlace que se propaga a impresión/recepción.
+export async function actualizarEnlaceInterno(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const userId = req.user?.userId;
+    const rol = req.user?.rol;
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+
+    const carpetaId = Number(req.params.id);
+    if (!Number.isFinite(carpetaId) || carpetaId <= 0) {
+      res.status(400).json({ success: false, error: 'id de carpeta inválido' });
+      return;
+    }
+    const { enlace_interno } = req.body as { enlace_interno?: string | null };
+    const upd = await actualizarEnlaceInternoCarpeta({
+      carpetaId,
+      enlaceInterno: typeof enlace_interno === 'string' ? enlace_interno : null,
+      userId,
+      rol,
+    });
+    res.json({ success: true, data: upd });
+  } catch (error) {
+    console.error('Error actualizar enlace interno carpeta:', error);
+    const message = error instanceof Error ? error.message : 'Error al actualizar enlace interno';
+    res.status(400).json({ success: false, error: message });
+  }
+}
+
+// Jos 2026-12-01 (Fase 4): lista carpetas de una tarea de revision
+// multi-carpeta. El modal de atencion de la tarea lo consume para pintar la
+// vista agrupada.
+export async function listarCarpetasDeTarea(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+    const tareaId = Number(req.params.tareaId);
+    if (!Number.isFinite(tareaId) || tareaId <= 0) {
+      res.status(400).json({ success: false, error: 'tareaId inválido' });
+      return;
+    }
+    const data = await listarCarpetasPorTarea(tareaId);
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error listar carpetas de tarea:', error);
+    const message = error instanceof Error ? error.message : 'Error al listar carpetas de tarea';
+    res.status(500).json({ success: false, error: message });
   }
 }
