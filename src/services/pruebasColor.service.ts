@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import prisma from '../utils/prisma';
 import { emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { logHistorial } from '../utils/historial';
@@ -1957,4 +1958,430 @@ async function leerAdjuntosDeUltimaRevisionAprobada(pruebaId: number): Promise<{
   } catch {
     return { archivo_adjunto: null, enlace_adjunto: null };
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Jos 2026-12-01 (Asana #1216760439486661, Fase 3): solicitud con "carpetas"
+// (clasificaciones por artículo único). Reemplaza al batch legacy para nuevas
+// solicitudes. Cada carpeta agrupa N circuitos del mismo articulo + K artes
+// + 1 enlace cliente. La solicitud madre crea UNA sola tarea de revisión que
+// agrupa todas las carpetas y todos sus artes. Retrocompat: pruebas viejas
+// (sin carpeta_id) siguen funcionando con el flujo original.
+
+export interface CrearSolicitudCarpetasInput {
+  propuestaId: number;
+  tipo?: TipoPrueba;
+  notas?: string | null;
+  createdBy: number;
+  createdByNombre: string;
+  carpetas: Array<{
+    nombre_articulo: string;
+    sc_ids: number[];
+    enlace_cliente?: string | null;
+    artes: Array<{
+      archivo: string;
+      archivo_data?: string | null;
+      nombre_arte: string;
+    }>;
+  }>;
+}
+
+export interface CrearSolicitudCarpetasResult {
+  solicitud_batch_id: string;
+  tarea_revision_id: number | null;
+  carpetas: Array<{
+    id: number;
+    nombre_articulo: string;
+    sc_ids: number[];
+    pruebas_ids: number[];
+  }>;
+}
+
+export async function crearPruebaColorSolicitudCarpetas(
+  input: CrearSolicitudCarpetasInput,
+): Promise<CrearSolicitudCarpetasResult> {
+  const { propuestaId, createdBy, createdByNombre } = input;
+  const tipo: TipoPrueba = input.tipo || 'prueba_color';
+  const carpetas = input.carpetas || [];
+  if (carpetas.length === 0) throw new Error('Debes enviar al menos una carpeta/artículo');
+
+  // Validación previa de contenido. Hago todo el chequeo antes de escribir
+  // para que un error no deje medias carpetas creadas.
+  for (const [i, c] of carpetas.entries()) {
+    if (!c.nombre_articulo || !c.nombre_articulo.trim()) throw new Error(`carpetas[${i}].nombre_articulo requerido`);
+    if (!Array.isArray(c.sc_ids) || c.sc_ids.length === 0) throw new Error(`carpetas[${i}].sc_ids debe incluir al menos un circuito`);
+    if (!Array.isArray(c.artes) || c.artes.length === 0) throw new Error(`carpetas[${i}].artes debe incluir al menos un arte`);
+    for (const [j, a] of c.artes.entries()) {
+      if (!a.archivo || !a.archivo.trim()) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
+      if (!a.nombre_arte || !a.nombre_arte.trim()) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
+    }
+  }
+
+  // Resolver circuitos de todas las carpetas en un solo query para validar
+  // que pertenecen a la propuesta y traer su articulo/formato/ciudad.
+  const allScIds = Array.from(new Set(carpetas.flatMap(c => c.sc_ids)));
+  const caras = await prisma.solicitudCaras.findMany({
+    where: { id: { in: allScIds }, idquote: String(propuestaId) },
+    select: { id: true, articulo: true, formato: true, ciudad: true },
+  });
+  const carasById = new Map<number, typeof caras[number]>();
+  for (const sc of caras) carasById.set(sc.id, sc);
+  for (const scId of allScIds) {
+    if (!carasById.has(scId)) throw new Error(`Circuito #${scId} no pertenece a la propuesta #${propuestaId}`);
+  }
+
+  const campaniaId = await resolverCampaniaIdDePropuesta(propuestaId);
+  const solicitudBatchId = randomUUID();
+
+  const carpetasCreadas: CrearSolicitudCarpetasResult['carpetas'] = [];
+  const todasPruebasIds: number[] = [];
+
+  // Crear cada carpeta + sus circuitos + sus artes. Hago cada carpeta en su
+  // propio bloque; si una falla, revierto manualmente las anteriores. Para
+  // simplicidad uso una transaction unica.
+  await prisma.$transaction(async (tx) => {
+    for (const c of carpetas) {
+      const enlaceCliente = (c.enlace_cliente || '').trim();
+      const carpeta = await tx.prueba_color_carpeta.create({
+        data: {
+          propuesta_id: propuestaId,
+          tipo,
+          nombre_articulo: c.nombre_articulo.trim(),
+          enlace_cliente: enlaceCliente || null,
+          enlace_interno: null,
+          solicitud_batch_id: solicitudBatchId,
+          tarea_revision_id: null, // se actualiza al crear la tarea más abajo
+          estatus: 'pendiente',
+          created_by: createdBy,
+          created_by_nombre: createdByNombre,
+        },
+        select: { id: true, nombre_articulo: true },
+      });
+
+      // Circuitos de la carpeta (M:N). createMany no soporta skipDuplicates
+      // en MySQL con Prisma 5 para unique composite, pero el UNIQUE garantiza
+      // que no se dupliquen. Si acaso, el catch de la tx los atrapa.
+      await tx.prueba_color_carpeta_circuito.createMany({
+        data: c.sc_ids.map(scId => ({ carpeta_id: carpeta.id, sc_id: scId })),
+      });
+
+      // Pruebas (artes) dentro de la carpeta. sc_id usa el primer circuito
+      // como "representativo" (la relación real está en la M:N), carpeta_id
+      // enlaza al modelo nuevo. version crece con N artes dentro de la carpeta.
+      const scRepresentativo = c.sc_ids[0];
+      const pruebasIds: number[] = [];
+      let v = 1;
+      for (const a of c.artes) {
+        const prueba = await tx.pruebas_color.create({
+          data: {
+            propuesta_id: propuestaId,
+            sc_id: scRepresentativo,
+            campania_id: campaniaId,
+            reserva_id: null,
+            archivo: a.archivo.trim(),
+            archivo_data: a.archivo_data || null,
+            // Jos 2026-12-01: enlace_externo por arte queda deprecado — los
+            // enlaces viven ahora en la carpeta (cliente + interno). Dejamos
+            // en null para no confundir al front.
+            enlace_externo: null,
+            nombre_arte: a.nombre_arte.trim(),
+            notas: input.notas || null,
+            estatus: 'revision_artes',
+            tipo,
+            version: v,
+            carpeta_id: carpeta.id,
+            created_by: createdBy,
+            created_by_nombre: createdByNombre,
+          },
+          select: { id: true },
+        });
+        pruebasIds.push(prueba.id);
+        todasPruebasIds.push(prueba.id);
+        v += 1;
+      }
+
+      carpetasCreadas.push({
+        id: carpeta.id,
+        nombre_articulo: carpeta.nombre_articulo,
+        sc_ids: [...c.sc_ids],
+        pruebas_ids: pruebasIds,
+      });
+    }
+  });
+
+  // UNA sola tarea de Revisión para TODAS las carpetas de la solicitud. Pasa
+  // multiCarpeta en contenido para que el front sepa pintar la vista de
+  // carpetas en vez del batch plano. Resumen mostrado en titulo/descripcion.
+  let tareaRevisionId: number | null = null;
+  try {
+    const primeraCarpeta = carpetasCreadas[0];
+    const scPrimario = primeraCarpeta.sc_ids[0];
+    const scDatos = carasById.get(scPrimario);
+    const totalArtes = todasPruebasIds.length;
+    const totalCarpetas = carpetasCreadas.length;
+    const detalleCarpetas = carpetasCreadas
+      .map(cc => `${cc.nombre_articulo} (${cc.pruebas_ids.length} arte${cc.pruebas_ids.length === 1 ? '' : 's'})`)
+      .join(', ');
+
+    tareaRevisionId = await crearTareaRevisionArteMultiCarpeta({
+      pruebasIds: todasPruebasIds,
+      carpetasIds: carpetasCreadas.map(cc => cc.id),
+      propuestaId,
+      solicitanteNombre: createdByNombre,
+      solicitanteId: createdBy,
+      scPrimario,
+      articuloPrimario: scDatos?.articulo || primeraCarpeta.nombre_articulo,
+      formatoPrimario: scDatos?.formato || null,
+      ciudadPrimario: scDatos?.ciudad || null,
+      resumenCarpetas: detalleCarpetas,
+      totalCarpetas,
+      totalArtes,
+    });
+  } catch (e) {
+    console.error('[pruebasColor.crearSolicitudCarpetas] crear tarea revision multi-carpeta falló:', e);
+  }
+
+  if (tareaRevisionId) {
+    try {
+      // Propaga tarea a cada carpeta + a cada prueba del batch.
+      await prisma.prueba_color_carpeta.updateMany({
+        where: { id: { in: carpetasCreadas.map(cc => cc.id) } },
+        data: { tarea_revision_id: tareaRevisionId },
+      });
+      await prisma.pruebas_color.updateMany({
+        where: { id: { in: todasPruebasIds } },
+        data: { tarea_revision_id: tareaRevisionId },
+      });
+    } catch (e) {
+      console.error('[pruebasColor.crearSolicitudCarpetas] enlazar tarea_revision_id falló:', e);
+    }
+  }
+
+  try {
+    await logHistorial({
+      tipo: 'Propuesta',
+      refId: propuestaId,
+      accion: `Solicitó ${tipo === 'revision_anticipada' ? 'revisión anticipada' : 'prueba de color'} con ${carpetasCreadas.length} artículo(s) y ${todasPruebasIds.length} arte(s)`,
+      usuario: createdByNombre,
+      usuarioId: createdBy,
+      origen: 'pruebas_color',
+      extras: {
+        solicitud_batch_id: solicitudBatchId,
+        tarea_revision_id: tareaRevisionId,
+        carpetas: carpetasCreadas.map(cc => ({ id: cc.id, articulo: cc.nombre_articulo, sc_ids: cc.sc_ids, pruebas: cc.pruebas_ids.length })),
+        campaniaId,
+      },
+    });
+  } catch (e) {
+    console.error('[pruebasColor.crearSolicitudCarpetas] logHistorial falló:', e);
+  }
+
+  try {
+    emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
+      tareaId: tareaRevisionId,
+      tipo: tipo === 'revision_anticipada' ? 'Revisión Anticipada' : 'Prueba de Color',
+      propuestaId,
+      solicitudBatchId,
+    });
+  } catch (e) {
+    console.error('[pruebasColor.crearSolicitudCarpetas] emitToAll falló:', e);
+  }
+
+  return {
+    solicitud_batch_id: solicitudBatchId,
+    tarea_revision_id: tareaRevisionId,
+    carpetas: carpetasCreadas,
+  };
+}
+
+// Jos 2026-12-01: variante de crearTareaRevisionArte que acepta multi-carpeta.
+// Reusa la estructura de contenido pero añade carpetasIds + esMultiCarpeta
+// para que el front resuelva el modal nuevo.
+async function crearTareaRevisionArteMultiCarpeta(opts: {
+  pruebasIds: number[];
+  carpetasIds: number[];
+  propuestaId: number;
+  solicitanteNombre: string;
+  solicitanteId: number;
+  scPrimario: number;
+  articuloPrimario: string | null;
+  formatoPrimario: string | null;
+  ciudadPrimario: string | null;
+  resumenCarpetas: string;
+  totalCarpetas: number;
+  totalArtes: number;
+}): Promise<number | null> {
+  const usuariosDiseno = await prisma.usuario.findMany({
+    where: {
+      deleted_at: null,
+      OR: [
+        { user_role: 'Coordinador de Diseño' },
+        { user_role: 'Coordinador de Diseno' },
+        { user_role: 'Diseñador' },
+        { user_role: 'Diseñadores' },
+      ],
+    },
+    select: { id: true, nombre: true, user_role: true },
+  });
+  if (usuariosDiseno.length === 0) {
+    console.warn('[pruebasColor] Sin usuarios de Diseño configurados — solicitud multi-carpeta guardada sin tarea.');
+    return null;
+  }
+  const coordinador = usuariosDiseno.find(u => u.user_role === 'Coordinador de Diseño' || u.user_role === 'Coordinador de Diseno');
+  const responsable = coordinador || usuariosDiseno[0];
+
+  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  const fechaFin = new Date(now); fechaFin.setDate(fechaFin.getDate() + 3);
+
+  const detalleCircuito = [opts.articuloPrimario, opts.formatoPrimario, opts.ciudadPrimario].filter(Boolean).join(' · ') || `#${opts.scPrimario}`;
+  const descripcion = [
+    `${opts.solicitanteNombre} solicitó una revisión anticipada con ${opts.totalCarpetas} artículo${opts.totalCarpetas === 1 ? '' : 's'} (${opts.totalArtes} arte${opts.totalArtes === 1 ? '' : 's'} en total).`,
+    `Artículos: ${opts.resumenCarpetas}.`,
+    `Revisa cada arte y aprueba o rechaza antes de cerrar la tarea.`,
+  ].join(' ');
+
+  const contenidoJson = {
+    // Compat singular (algunas queries antiguas solo revisan pruebaColorId).
+    pruebaColorId: opts.pruebasIds[0],
+    pruebaColorIds: opts.pruebasIds,
+    carpetaIds: opts.carpetasIds,
+    esMultiCarpeta: true,
+    scId: opts.scPrimario,
+    propuestaId: opts.propuestaId,
+    solicitanteId: opts.solicitanteId,
+    origen: 'prueba_color_revision_multi_carpeta',
+  };
+
+  const tarea = await prisma.tareas.create({
+    data: {
+      tipo: 'Revisión de artes',
+      titulo: `Revisión de ${opts.totalArtes} arte${opts.totalArtes === 1 ? '' : 's'} (${opts.totalCarpetas} artículo${opts.totalCarpetas === 1 ? '' : 's'}) - Propuesta #${opts.propuestaId}`,
+      descripcion,
+      estatus: 'Pendiente',
+      id_responsable: responsable.id,
+      responsable: responsable.nombre,
+      id_solicitud: '',
+      id_propuesta: String(opts.propuestaId),
+      campania_id: null,
+      archivo: null,
+      id_asignado: usuariosDiseno.map(u => u.id).join(','),
+      asignado: usuariosDiseno.map(u => u.nombre).join(', '),
+      contenido: JSON.stringify(contenidoJson),
+      fecha_inicio: now,
+      fecha_fin: fechaFin,
+    },
+    select: { id: true },
+  });
+  // detalleCircuito queda en el descripcion/contenido para visibilidad del
+  // revisor; no existe columna propia en el modelo de tareas.
+  void detalleCircuito;
+  return tarea.id;
+}
+
+// Listar carpetas de una propuesta con sus artes + circuitos resueltos. El
+// front usa este listado para pintar el flujo nuevo de "carpetas" cuando
+// detecta carpeta_id en las pruebas o cuando se abre una tarea multi-carpeta.
+export async function listarCarpetasPorPropuesta(
+  propuestaId: number,
+  tipo?: TipoPrueba,
+): Promise<Array<{
+  id: number;
+  nombre_articulo: string;
+  tipo: string;
+  enlace_cliente: string | null;
+  enlace_interno: string | null;
+  solicitud_batch_id: string | null;
+  tarea_revision_id: number | null;
+  estatus: string;
+  created_at: Date;
+  sc_ids: number[];
+  pruebas: Array<{
+    id: number;
+    archivo: string;
+    nombre_arte: string | null;
+    estatus: string;
+    version: number;
+  }>;
+}>> {
+  const where: { propuesta_id: number; deleted_at: null; tipo?: string } = { propuesta_id: propuestaId, deleted_at: null };
+  if (tipo) where.tipo = tipo;
+
+  const carpetas = await prisma.prueba_color_carpeta.findMany({
+    where,
+    orderBy: { id: 'desc' },
+  });
+  if (carpetas.length === 0) return [];
+
+  const carpetaIds = carpetas.map(c => c.id);
+  const [circuitos, pruebas] = await Promise.all([
+    prisma.prueba_color_carpeta_circuito.findMany({
+      where: { carpeta_id: { in: carpetaIds } },
+      select: { carpeta_id: true, sc_id: true },
+    }),
+    prisma.pruebas_color.findMany({
+      where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
+      orderBy: { version: 'asc' },
+      select: { id: true, carpeta_id: true, archivo: true, nombre_arte: true, estatus: true, version: true },
+    }),
+  ]);
+
+  const scPorCarpeta = new Map<number, number[]>();
+  for (const r of circuitos) {
+    const arr = scPorCarpeta.get(r.carpeta_id) || [];
+    arr.push(r.sc_id);
+    scPorCarpeta.set(r.carpeta_id, arr);
+  }
+  const pruebasPorCarpeta = new Map<number, typeof pruebas>();
+  for (const p of pruebas) {
+    if (p.carpeta_id == null) continue;
+    const arr = pruebasPorCarpeta.get(p.carpeta_id) || [];
+    arr.push(p);
+    pruebasPorCarpeta.set(p.carpeta_id, arr);
+  }
+
+  return carpetas.map(c => ({
+    id: c.id,
+    nombre_articulo: c.nombre_articulo,
+    tipo: c.tipo,
+    enlace_cliente: c.enlace_cliente,
+    enlace_interno: c.enlace_interno,
+    solicitud_batch_id: c.solicitud_batch_id,
+    tarea_revision_id: c.tarea_revision_id,
+    estatus: c.estatus,
+    created_at: c.created_at,
+    sc_ids: scPorCarpeta.get(c.id) || [],
+    pruebas: (pruebasPorCarpeta.get(c.id) || []).map(p => ({
+      id: p.id,
+      archivo: p.archivo,
+      nombre_arte: p.nombre_arte,
+      estatus: p.estatus,
+      version: p.version,
+    })),
+  }));
+}
+
+// Jos 2026-12-01: actualizar enlace cliente de una carpeta (editable desde
+// la tarea de revision). Solo el creador o un admin pueden editarlo.
+export async function actualizarEnlaceClienteCarpeta(input: {
+  carpetaId: number;
+  enlaceCliente: string | null;
+  userId: number;
+  rol: string | null | undefined;
+}): Promise<{ id: number; enlace_cliente: string | null }> {
+  const carpeta = await prisma.prueba_color_carpeta.findFirst({
+    where: { id: input.carpetaId, deleted_at: null },
+    select: { id: true, created_by: true, enlace_cliente: true },
+  });
+  if (!carpeta) throw new Error('Carpeta no encontrada');
+  const esCreador = carpeta.created_by === input.userId;
+  const esAdmin = input.rol === 'Administrador' || input.rol === 'DEV';
+  if (!esCreador && !esAdmin) throw new Error('Solo el creador puede editar el enlace cliente');
+
+  const clean = input.enlaceCliente == null ? null : String(input.enlaceCliente).trim() || null;
+  const upd = await prisma.prueba_color_carpeta.update({
+    where: { id: input.carpetaId },
+    data: { enlace_cliente: clean },
+    select: { id: true, enlace_cliente: true },
+  });
+  return upd;
 }

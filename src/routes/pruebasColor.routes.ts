@@ -1,6 +1,19 @@
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
-import { crear, crearBatch, listar, actualizarEstatus, eliminar, listarTareas, resolverTarea, reenviar, reenviarBatch } from '../controllers/pruebasColor.controller';
+import {
+  crear,
+  crearBatch,
+  crearSolicitudCarpetas,
+  listarCarpetas,
+  actualizarEnlaceCliente,
+  listar,
+  actualizarEstatus,
+  eliminar,
+  listarTareas,
+  resolverTarea,
+  reenviar,
+  reenviarBatch,
+} from '../controllers/pruebasColor.controller';
 
 const router = Router();
 router.use(authMiddleware);
@@ -13,6 +26,12 @@ router.post('/', crear);
 // sueltas; ahora todos los artes del mismo circuito van en UNA sola tarea
 // con acciones individuales y masivas.
 router.post('/batch', crearBatch);
+// Jos 2026-12-01 (Fase 3 carpetas): solicitud nueva con N carpetas (una por
+// articulo unico), cada una con sus circuitos + artes + enlace_cliente.
+// Crea UNA tarea de revision para toda la solicitud. #1216760439486661
+router.post('/solicitud-carpetas', crearSolicitudCarpetas);
+router.get('/carpetas', listarCarpetas);
+router.patch('/carpetas/:id/enlace-cliente', actualizarEnlaceCliente);
 router.patch('/:id/estatus', actualizarEstatus);
 router.delete('/:id', eliminar);
 
