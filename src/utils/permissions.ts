@@ -141,6 +141,27 @@ export const esTrafico = (rol?: string | null): boolean => /trafico/i.test(Strin
 // Admin del sistema: Administrador y DEV (case-insensitive, tolerante a espacios).
 export const esAdmin = (rol?: string | null): boolean => /^(administrador|dev)$/i.test(String(rol || '').trim());
 
+// Usuarios con acceso a BLOQUEAR CIRCUITO por EXCEPCIÓN (además de Tráfico/Admin),
+// por nombre. Pedido de Jos (2026-11): habilitar a personas puntuales sin cambiarles
+// el rol. Match por TOKENS: cada palabra del nombre listado debe estar presente en el
+// nombre del usuario (tolerante a apellidos extra / acentos / mayúsculas).
+// Mantener en sync con front/src/lib/permissions.ts (USUARIOS_BLOQUEO_EXTRA).
+export const USUARIOS_BLOQUEO_EXTRA: string[] = [
+  'Rodrigo Margain',
+  'Ricardo Carvajal',
+  'Angel Romo',
+];
+const normNombreBloqueo = (s?: string | null): string =>
+  (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
+export const esUsuarioBloqueoExtra = (nombre?: string | null): boolean => {
+  const toks = new Set(normNombreBloqueo(nombre).split(' ').filter(Boolean));
+  if (toks.size === 0) return false;
+  return USUARIOS_BLOQUEO_EXTRA.some(u => {
+    const want = normNombreBloqueo(u).split(' ').filter(Boolean);
+    return want.length > 0 && want.every(w => toks.has(w));
+  });
+};
+
 // toFixed(2) para comparar decimales sin falsos positivos por precisión float
 // (mismo criterio que decimalEq/decimalEqC en los controllers).
 const dec2Tarifa = (v: unknown): string => {
