@@ -6,6 +6,7 @@
 
 import { Prisma, PrismaClient } from '@prisma/client';
 import { parseCircuitoDigital } from '../lib/circuitos';
+import { articuloUDCPantallas, udcPantallaNum } from '../lib/udc';
 import { registrarReservaCreada } from './conflictos-live.service';
 
 const prisma = new PrismaClient();
@@ -266,6 +267,98 @@ export async function autoReservarCircuito(params: AutoReservarParams): Promise<
     if (!r) throw new Error('El artículo no es un circuito digital');
     return r;
   });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// UDC (aeropuerto AICM) — auto-reserva de pantallas al pasar solicitud→propuesta.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface AutoReservarUdcParams {
+  solicitudCaraId: number;
+  itemCode: string;
+  clienteId: number;
+  fechaInicio: Date | string;
+  fechaFin: Date | string;
+  esMensual: boolean;
+}
+
+/**
+ * Reserva automáticamente las pantallas que un artículo UDC representa.
+ *
+ * - Solo aplica a artículos UDC con pantallas DEFINIDAS (articuloUDCPantallas).
+ *   Si el artículo no tiene pantallas definidas → retorna null (se queda en
+ *   reserva manual, que es justo la excepción deseada).
+ * - UDC es DIGITAL (cupo ilimitado): no hay conflicto de ocupación, siempre
+ *   reserva un espacio por pantalla.
+ * - Estatus = 'Reservado' (o 'Bonificado' si BF/CF/CT) para quedar IDÉNTICA a
+ *   la reserva manual del modal (createReservas en propuestas.controller).
+ * - Idempotente: si la cara ya tiene reservas, no duplica.
+ * - Tolerante: si la BD no tiene sembrado el inventario AICM (o faltan espacios),
+ *   NO lanza — retorna 0 para que el flujo de atender siga y se pueda reservar
+ *   a mano. Se corre DENTRO del `tx` del caller.
+ */
+export async function autoReservarUdcSiAplica(
+  tx: Prisma.TransactionClient,
+  params: AutoReservarUdcParams
+): Promise<{ reservadas: number } | null> {
+  const nums = articuloUDCPantallas(params.itemCode);
+  if (!nums || nums.length === 0) return null; // sin pantallas definidas → manual
+
+  // Idempotencia: no duplicar si la cara ya tiene reservas.
+  const existing = await tx.reservas.count({
+    where: { solicitudCaras_id: params.solicitudCaraId, deleted_at: null },
+  });
+  if (existing > 0) return { reservadas: 0 };
+
+  // Inventarios del aeropuerto (sembrados con plaza AICM).
+  const invs = await tx.$queryRawUnsafe<{ id: number; codigo_unico: string }[]>(
+    `SELECT id, codigo_unico FROM inventarios WHERE UPPER(plaza) LIKE 'AICM%'`
+  );
+  if (invs.length === 0) return { reservadas: 0 }; // BD sin sembrar → manual
+
+  // Empatar las pantallas del artículo con los inventarios reales por número
+  // canónico de pantalla (udcPantallaNum).
+  const wanted = new Set(nums.map(n => n.toUpperCase()));
+  const target = invs.filter(i => wanted.has(udcPantallaNum(i.codigo_unico).toUpperCase()));
+  if (target.length === 0) return { reservadas: 0 };
+
+  // Calendario anclado (igual que la reserva manual / el motor de circuitos).
+  const cal = await resolverCalendarioReserva(tx, params.fechaInicio, params.fechaFin, params.esMensual);
+
+  // Estatus = espejo del manual: BF/CF/CT → 'Bonificado', el resto → 'Reservado'.
+  const art = (params.itemCode || '').toUpperCase();
+  const esBonificado = art.startsWith('BF') || art.startsWith('CF') || art.startsWith('CT');
+  const estatus = esBonificado ? 'Bonificado' : 'Reservado';
+
+  const now = new Date();
+  let reservadas = 0;
+  for (const inv of target) {
+    // UDC es digital: cualquier espacio del inventario sirve (tomamos el primero).
+    const esp = await tx.$queryRawUnsafe<{ id: number }[]>(
+      `SELECT id FROM espacio_inventario WHERE inventario_id = ? ORDER BY numero_espacio LIMIT 1`,
+      inv.id
+    );
+    if (!esp.length) continue; // pantalla sin espacios creados → se reserva a mano
+    await tx.reservas.create({
+      data: {
+        inventario_id: esp[0].id, // reservas.inventario_id = espacio_inventario.id
+        calendario_id: cal.id,
+        cliente_id: params.clienteId,
+        solicitudCaras_id: params.solicitudCaraId,
+        estatus,
+        estatus_original: estatus,
+        arte_aprobado: 'Pendiente',
+        comentario_rechazo: '',
+        fecha_testigo: now,
+        imagen_testigo: '',
+        instalado: false,
+        tarea: '',
+        grupo_completo_id: null,
+      },
+    });
+    reservadas++;
+  }
+  return { reservadas };
 }
 
 /**
