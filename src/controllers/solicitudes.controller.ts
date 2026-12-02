@@ -12,7 +12,7 @@ import {
   aprobarFiltroDg,
   rechazarFiltroDgComoCorreccion,
 } from '../services/autorizacion.service';
-import { autoReservarCircuitoSiAplica } from '../services/circuitos.service';
+import { autoReservarCircuitoSiAplica, autoReservarUdcSiAplica } from '../services/circuitos.service';
 import { isCircuitoDigital } from '../lib/circuitos';
 import { bonifCaraOverride } from '../utils/bonifCara';
 import { emitToSolicitudes, emitToSolicitud, emitToDashboard, emitToCampanas, emitToAll, SOCKET_EVENTS } from '../config/socket';
@@ -3148,6 +3148,36 @@ export class SolicitudesController {
               } : {}),
             },
           });
+        }
+
+        // [UDC] Auto-reserva de pantallas al atender (solicitud→propuesta).
+        // Solo aeropuerto AICM: reserva las pantallas que cada artículo UDC
+        // representa, igual que si la asesora las reservara a mano desde el modal.
+        // Los artículos SIN pantallas definidas se quedan en reserva manual.
+        // Best-effort: si una cara falla, se loguea y la propuesta igual avanza.
+        if (propuesta && String((solicitud as any).sap_database || '').toUpperCase() === 'UDC') {
+          const esMensualUdc = String((cotizacion as any)?.tipo_periodo || '').toLowerCase() === 'mensual';
+          const carasUdc = await tx.solicitudCaras.findMany({
+            where: { idquote: propuesta.id.toString() },
+            select: { id: true, articulo: true, inicio_periodo: true, fin_periodo: true },
+          });
+          let totalUdc = 0;
+          for (const c of carasUdc) {
+            try {
+              const r = await autoReservarUdcSiAplica(tx, {
+                solicitudCaraId: c.id,
+                itemCode: c.articulo || '',
+                clienteId: (propuesta as any).cliente_id || 0,
+                fechaInicio: c.inicio_periodo,
+                fechaFin: c.fin_periodo,
+                esMensual: esMensualUdc,
+              });
+              if (r) totalUdc += r.reservadas;
+            } catch (e: any) {
+              console.error(`[udc auto-reserva] cara ${c.id}:`, e?.message || e);
+            }
+          }
+          if (totalUdc > 0) console.log(`[udc auto-reserva] propuesta ${propuesta.id}: ${totalUdc} pantalla(s) reservada(s)`);
         }
 
         // Update existing tareas to "Atendido"
