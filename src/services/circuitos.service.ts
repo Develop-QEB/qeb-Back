@@ -7,6 +7,7 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { parseCircuitoDigital } from '../lib/circuitos';
 import { articuloUDCPantallas, udcPantallaNum } from '../lib/udc';
+import { ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL } from './inventario-bloqueo.service';
 import { registrarReservaCreada } from './conflictos-live.service';
 
 const prisma = new PrismaClient();
@@ -311,8 +312,15 @@ export async function autoReservarUdcSiAplica(
   if (existing > 0) return { reservadas: 0 };
 
   // Inventarios del aeropuerto (sembrados con plaza AICM).
+  // CANDADO DE ESTATUS: una pantalla No Disponible/Bloqueado/Inhabilitado/Inactivo
+  // NO se puede ocupar, y esta auto-reserva corre del lado servidor sin pasar por
+  // el buscador, asi que es el unico filtro que la detiene. Mismo criterio que
+  // `esInventarioNoUtilizable` en createReservaConLock (inventario-bloqueo.service),
+  // via la MISMA constante para que no se desincronice si se agrega un estatus.
   const invs = await tx.$queryRawUnsafe<{ id: number; codigo_unico: string }[]>(
-    `SELECT id, codigo_unico FROM inventarios WHERE UPPER(plaza) LIKE 'AICM%'`
+    `SELECT id, codigo_unico FROM inventarios
+      WHERE UPPER(plaza) LIKE 'AICM%'
+        AND (estatus IS NULL OR estatus NOT IN (${ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL}))`
   );
   if (invs.length === 0) return { reservadas: 0 }; // BD sin sembrar → manual
 
