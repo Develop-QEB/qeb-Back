@@ -124,13 +124,97 @@ function autorizacion(r: unknown) {
   return Object.keys(out).length ? out : undefined;
 }
 
+// ---- cliente homologado -------------------------------------------------------
+//
+// En los tres módulos "cliente" y "razon_social" salen del MISMO lugar: el catálogo
+// de clientes (tabla cliente), igual que la pantalla de Clientes:
+//   cliente      = T0_U_Cliente      (el anunciante)
+//   razon_social = T0_U_RazonSocial  (quien factura)
+// Antes cada listado daba un campo distinto (la solicitud su copia de la razón
+// social, la propuesta T1_U_Cliente, la campaña T0_U_Cliente), así que el mismo
+// registro "cambiaba" de cliente según el módulo.
+
+interface DirectorioClientes {
+  porId: Map<number, Fila>;
+  porCuic: Map<number, Fila[]>;
+}
+let clientesCache: { dir: DirectorioClientes; hasta: number } | null = null;
+let clientesEnCurso: Promise<DirectorioClientes> | null = null;
+
+/** Catálogo de clientes (~600 filas, 420 KB): 10 min en memoria, una sola descarga a la vez. */
+async function directorioClientes(usuario: UsuarioMcp): Promise<DirectorioClientes> {
+  if (clientesCache && clientesCache.hasta > Date.now()) return clientesCache.dir;
+  if (!clientesEnCurso) {
+    clientesEnCurso = apiGet<{ data: Fila[] }>(usuario, '/clientes/full')
+      .then(r => {
+        const dir: DirectorioClientes = { porId: new Map(), porCuic: new Map() };
+        for (const c of r.data || []) {
+          dir.porId.set(Number(c.id), c);
+          if (c.CUIC != null) {
+            const lista = dir.porCuic.get(Number(c.CUIC)) || [];
+            lista.push(c);
+            dir.porCuic.set(Number(c.CUIC), lista);
+          }
+        }
+        clientesCache = { dir, hasta: Date.now() + ESTATUS_TTL_MS };
+        return dir;
+      })
+      .finally(() => { clientesEnCurso = null; });
+  }
+  try {
+    return await clientesEnCurso;
+  } catch {
+    // Sin catálogo no se cae la consulta: cada módulo usa lo que traiga su registro.
+    return clientesCache?.dir || { porId: new Map(), porCuic: new Map() };
+  }
+}
+
+/**
+ * Cliente del catálogo para un registro. cliente_id es el id del cliente; en ~2% de
+ * registros viejos guarda el CUIC, y ahí se desempata por base SAP.
+ */
+function clienteDe(dir: DirectorioClientes, f: Fila): Fila | undefined {
+  const id = Number(f.cliente_id);
+  if (Number.isFinite(id) && dir.porId.has(id)) return dir.porId.get(id);
+  for (const cuic of [Number(f.cuic), id]) {
+    const candidatos = Number.isFinite(cuic) ? dir.porCuic.get(cuic) : undefined;
+    if (!candidatos?.length) continue;
+    const mismaBase = candidatos.filter(c => f.sap_database && c.sap_database === f.sap_database);
+    if (mismaBase.length === 1) return mismaBase[0];
+    if (candidatos.length === 1) return candidatos[0];
+    // Varias filas con ese CUIC (una por marca/producto): comparten anunciante y razón social.
+    const mismos = new Set(candidatos.map(c => `${c.T0_U_Cliente}|${c.T0_U_RazonSocial}`));
+    if (mismos.size === 1) return candidatos[0];
+  }
+  return undefined;
+}
+
 /** Campos que se devuelven al chat por módulo (la API trae muchos más, pensados para la pantalla). */
-const RECORTE: Record<Modulo, (f: Fila) => Fila> = {
-  solicitudes: f => ({
+/**
+ * La propuesta y la campaña se crean junto con la solicitud y quedan "en reposo" hasta que
+ * la solicitud se atiende. La pantalla de Propuestas las oculta pidiendo soloAtendidas=true
+ * (PropuestasPage.tsx); /propuestas/stats ya trae ese filtro fijo. El MCP debe pedir lo
+ * mismo o lista propuestas que en la app todavía no existen. Campañas no lo necesita: el
+ * listado ya excluye las 'inactiva'.
+ */
+const FILTRO_LISTADO: Record<Modulo, Record<string, string>> = {
+  solicitudes: {},
+  propuestas: { soloAtendidas: 'true' },
+  campanas: {},
+};
+
+/** Rechazada y Cancelada: el registro quedó sin efecto (sin inventario apartado; su dinero no es venta). */
+const sinEfecto = (estatus: unknown) => (/rechazad|cancelad/i.test(String(estatus)) ? true : undefined);
+
+const RECORTE: Record<Modulo, (f: Fila, cli?: Fila) => Fila> = {
+  solicitudes: (f, cli) => ({
     id: f.id,
     estatus: f.status,
     campana: texto(f.nombre_campania),
-    cliente: texto(f.razon_social),
+    cliente: texto(cli?.T0_U_Cliente),
+    // Sin cliente en el catálogo, la razón social que guardó la solicitud al crearse.
+    razon_social: texto(cli?.T0_U_RazonSocial || f.razon_social),
+    cuic: numero(f.cuic ?? cli?.CUIC),
     marca: texto(f.marca_nombre),
     producto: texto(f.producto_nombre),
     asesor: texto(f.asesor),
@@ -143,11 +227,16 @@ const RECORTE: Record<Modulo, (f: Fila) => Fila> = {
     presupuesto: numero(f.presupuesto),
     autorizacion: autorizacion(f.autorizacion_resumen),
   }),
-  propuestas: f => ({
+  propuestas: (f, cli) => ({
     id: f.id,
     estatus: f.status,
+    sin_efecto: sinEfecto(f.status),
+    // Liberada: la regla de 30 días le quitó las reservas; "caras" e "inversion" son lo solicitado, no inventario apartado.
+    reservas_liberadas: f.status === 'Liberada' ? true : undefined,
     campana: texto(f.campana_nombre),
-    cliente: texto(f.nombre_comercial),
+    cliente: texto(cli?.T0_U_Cliente || f.nombre_comercial),
+    razon_social: texto(cli?.T0_U_RazonSocial),
+    cuic: numero(f.cuic ?? cli?.CUIC),
     marca: texto(f.marca_nombre || f.marca),
     producto: texto(f.producto),
     asesor: texto(f.asesor),
@@ -157,16 +246,20 @@ const RECORTE: Record<Modulo, (f: Fila) => Fila> = {
     periodo: periodo(f.tipo_periodo, cat(f.catorcena_inicio, f.anio_inicio), cat(f.catorcena_fin, f.anio_fin), f.fecha_inicio, f.fecha_fin),
     formatos: texto(f.formatos),
     caras: numero(f.caras_esperadas_total),
-    precio: numero(f.precio),
+    // "inversion" = suma de los circuitos (con filtro de periodo, solo los de ese periodo).
+    // No se usa propuesta.precio: es un valor guardado que no se actualiza con los circuitos.
+    inversion: numero(f.inversion),
     autorizacion: autorizacion(f.autorizacion_resumen),
     ultima_actualizacion: f.updated_at ? dia(f.updated_at) : undefined,
   }),
-  campanas: f => ({
+  campanas: (f, cli) => ({
     id: f.id,
     estatus: f.status,
+    sin_efecto: sinEfecto(f.status),
     campana: texto(f.nombre),
-    cliente: texto(f.cliente_nombre),
-    razon_social: texto(f.cliente_razon_social),
+    cliente: texto(f.cliente_nombre || cli?.T0_U_Cliente),
+    razon_social: texto(f.cliente_razon_social || cli?.T0_U_RazonSocial),
+    cuic: numero(cli?.CUIC),
     marca: texto(f.T2_U_Marca),
     producto: texto(f.T2_U_Producto),
     asesor: texto(f.T0_U_Asesor),
@@ -175,7 +268,9 @@ const RECORTE: Record<Modulo, (f: Fila) => Fila> = {
     creada_por: texto(f.creador_nombre),
     periodo: periodo(f.tipo_periodo, cat(f.catorcena_inicio_num, f.catorcena_inicio_anio), cat(f.catorcena_fin_num, f.catorcena_fin_anio), f.fecha_inicio, f.fecha_fin),
     formatos: texto(f.formatos),
-    caras: numero(f.total_caras),
+    // caras_esperadas_total = caras de los circuitos SIN unidades de impresión (IM-).
+    // campania.total_caras es un valor guardado que se desactualiza; solo como respaldo.
+    caras: numero(f.caras_esperadas_total) || numero(f.total_caras),
     bonificacion: numero(f.bonificacion) || undefined,
     circuitos: numero(f.circuitos),
     inversion: numero(f.inversion),
@@ -272,7 +367,12 @@ function crearBusqueda(modulo: Modulo, name: string, title: string, description:
     title,
     description:
       `${description} Devuelve hasta ${POR_PAGINA} por página, solo de lo que el usuario puede ver en QEB. ` +
-      'El estatus se puede dar con nombre aproximado (p. ej. "ajuste cto"). Todos los filtros son opcionales y se combinan.',
+      'El estatus se puede dar con nombre aproximado (p. ej. "ajuste cto"). Todos los filtros son opcionales y se combinan. ' +
+      'En los resultados, "cliente" es el anunciante y "razon_social" es quien factura (ambos del catálogo de clientes); ' +
+      'con filtro de periodo, la cifra de dinero es solo de ese periodo (ver "aviso"). ' +
+      '"caras" son las caras SOLICITADAS en los circuitos, no las reservadas en inventario. Los registros con sin_efecto (Rechazada, ' +
+      'Cancelada) ya no tienen inventario apartado y su inversión no es venta: no la sumes a totales. reservas_liberadas = propuesta ' +
+      'en estatus Liberada (la regla de 30 días le quitó las reservas; conserva sus circuitos y su monto como referencia).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -294,19 +394,27 @@ function crearBusqueda(modulo: Modulo, name: string, title: string, description:
         status: estatus.length ? estatus.join(',') : undefined,
         search: busqueda,
         ...per.params,
+        ...FILTRO_LISTADO[modulo],
       });
       const filas = (r.data || []).slice(0, POR_PAGINA);
       const paginas = r.pagination?.totalPages ?? 1;
+      const dir = await directorioClientes(usuario);
+      // Con filtro de periodo, la API suma solo los circuitos que caen en ese periodo
+      // (en los tres módulos); sin el aviso, la cifra se confunde con el total.
+      const CIFRA: Record<Modulo, [string, string, string]> = {
+        solicitudes: ['El "presupuesto" de cada solicitud', 'de la solicitud', 'detalle_solicitud'],
+        propuestas: ['La "inversion" de cada propuesta', 'de la propuesta', 'detalle_propuesta'],
+        campanas: ['La "inversion" de cada campaña', 'de la campaña', 'detalle_campana'],
+      };
       return {
         total: r.pagination?.total ?? filas.length,
         pagina,
         paginas,
         filtros: { estatus: estatus.length ? estatus : 'todos', periodo: per.descripcion || 'todos', busqueda },
-        // En campañas, con filtro de periodo la API suma solo los circuitos de ese periodo.
-        aviso: modulo === 'campanas' && per.descripcion
-          ? `La "inversion" de cada campaña corresponde solo a ${per.descripcion}, no al total de la campaña (para el total usa detalle_campana).`
+        aviso: per.descripcion
+          ? `${CIFRA[modulo][0]} corresponde solo a ${per.descripcion}, no al total ${CIFRA[modulo][1]} (para el total usa ${CIFRA[modulo][2]}).`
           : undefined,
-        [NOMBRE[modulo]]: filas.map(RECORTE[modulo]),
+        [NOMBRE[modulo]]: filas.map(f => RECORTE[modulo](f, clienteDe(dir, f))),
         nota: paginas > pagina ? `Hay más resultados: pide la página ${pagina + 1} o afina los filtros.` : undefined,
       };
     },
@@ -354,7 +462,20 @@ const resumenPorEstatus: HerramientaMcp = {
     if (!RECORTE[modulo]) throw new ErrorDeUso('modulo debe ser solicitudes, propuestas o campanas.');
     const per = filtroPeriodo(args);
     const r = await apiGet<{ data: { total?: number; byStatus?: Record<string, number> } }>(usuario, `/${modulo}/stats`, per.params);
-    return { modulo: NOMBRE[modulo], periodo: per.descripcion || 'todos', total: r.data?.total, por_estatus: r.data?.byStatus || {} };
+    const porEstatus = r.data?.byStatus || {};
+    const sinEfectoTotal = Object.entries(porEstatus).reduce((s, [k, n]) => s + (sinEfecto(k) ? Number(n) || 0 : 0), 0);
+    return {
+      modulo: NOMBRE[modulo],
+      periodo: per.descripcion || 'todos',
+      total: r.data?.total,
+      por_estatus: porEstatus,
+      sin_efecto: sinEfectoTotal || undefined,
+      vigentes: r.data?.total !== undefined && sinEfectoTotal ? Number(r.data.total) - sinEfectoTotal : undefined,
+      nota: sinEfectoTotal
+        ? '"sin_efecto" suma Rechazada y Cancelada: son dos estatus distintos en QEB (Rechazada se pone a mano; Cancelada la pone el sistema al ' +
+          'eliminar la solicitud) pero significan lo mismo para el negocio: el registro no siguió. No tienen inventario apartado.'
+        : undefined,
+    };
   },
 };
 
@@ -363,6 +484,15 @@ const resumenPorEstatus: HerramientaMcp = {
 // ---------------------------------------------------------------------------
 
 const MAX_CIRCUITOS = 60;
+
+const contarFilas = (filas: Fila[], clave: (f: Fila) => unknown): Record<string, number> => {
+  const o: Record<string, number> = {};
+  for (const f of filas) {
+    const k = String(clave(f) ?? '').trim() || 'sin dato';
+    o[k] = (o[k] || 0) + 1;
+  }
+  return o;
+};
 
 let catorcenasCache: { filas: FilaCatorcena[]; hasta: number } | null = null;
 
@@ -382,7 +512,7 @@ export async function tablaCatorcenas(usuario: UsuarioMcp): Promise<FilaCatorcen
  * el detalle se autoriza contra el listado antes de pedir nada por id.
  */
 async function filaVisible(usuario: UsuarioMcp, modulo: Modulo, id: number): Promise<Fila> {
-  const r = await apiGet<{ data: Fila[] }>(usuario, `/${modulo}`, { search: id, limit: POR_PAGINA, page: 1 });
+  const r = await apiGet<{ data: Fila[] }>(usuario, `/${modulo}`, { search: id, limit: POR_PAGINA, page: 1, ...FILTRO_LISTADO[modulo] });
   const fila = (r.data || []).find(f => Number(f.id) === id);
   if (!fila) throw new ErrorDeUso(`No existe ese registro en ${NOMBRE[modulo]} con ID ${id}, o no tienes acceso a él.`);
   return fila;
@@ -410,26 +540,59 @@ function resumirCircuitos(caras: Fila[], cats: FilaCatorcena[], tipoPeriodo: unk
     return la === lb ? la : `${la} a ${lb}`;
   };
 
-  const porPeriodo: Record<string, { circuitos: number; caras_renta: number; caras_bonificadas: number; importe: number }> = {};
-  const totales = { circuitos: caras.length, caras_renta: 0, caras_bonificadas: 0, importe: 0 };
+  // Los artículos de impresión (IM-) no son caras: su "cantidad" son unidades a imprimir.
+  // Se reportan aparte (unidades_impresion, importe_impresion) y NO entran en caras_renta;
+  // En los totales, importe_total = importe_renta + importe_impresion: los tres van explícitos
+  // para que nadie sume la impresión dos veces y la inversión siga cuadrando.
+  // Mismo criterio que caras_esperadas_total en los listados. (Aprobado por Jos, 2026-12.)
+  interface Suma {
+    circuitos: number;
+    caras_renta: number;
+    caras_bonificadas: number;
+    lineas_impresion?: number;
+    unidades_impresion?: number;
+    importe_renta: number;
+    importe_impresion: number;
+    /** renta + impresión: la inversión total. */
+    importe_total: number;
+  }
+  const nueva = (): Suma => ({ circuitos: 0, caras_renta: 0, caras_bonificadas: 0, importe_renta: 0, importe_impresion: 0, importe_total: 0 });
+  const sumar = (s: Suma, esImpresion: boolean, cantidad: number, bonif: number, importe: number) => {
+    s.circuitos += 1;
+    s.importe_total += importe;
+    if (esImpresion) {
+      s.lineas_impresion = (s.lineas_impresion || 0) + 1;
+      s.unidades_impresion = (s.unidades_impresion || 0) + cantidad;
+      s.importe_impresion += importe;
+    } else {
+      s.caras_renta += cantidad;
+      s.caras_bonificadas += bonif;
+      s.importe_renta += importe;
+    }
+  };
+
+  const porPeriodo: Record<string, Suma> = {};
+  const totales = nueva();
   const lista = caras.map(c => {
     const per = etiqueta(c);
+    const esImpresion = String(c.articulo || '').trim().toUpperCase().startsWith('IM');
     const renta = Number(c.caras) || 0;
     const bonif = Number(c.bonificacion) || 0;
     const importe = Number(c.costo) || 0;
-    const p = (porPeriodo[per] ||= { circuitos: 0, caras_renta: 0, caras_bonificadas: 0, importe: 0 });
-    p.circuitos += 1; p.caras_renta += renta; p.caras_bonificadas += bonif; p.importe += importe;
-    totales.caras_renta += renta; totales.caras_bonificadas += bonif; totales.importe += importe;
+    sumar((porPeriodo[per] ||= nueva()), esImpresion, renta, bonif, importe);
+    sumar(totales, esImpresion, renta, bonif, importe);
     const pendiente = [c.autorizacion_dg, c.autorizacion_dcm].some(a => a && a !== 'aprobado');
     return {
       articulo: c.articulo,
+      es_impresion: esImpresion || undefined,
       formato: texto(c.formato),
       tipo: c.tipo,
       plaza: texto(c.estados),
       ciudades: texto(c.ciudad, 90),
       periodo: per,
-      caras_renta: renta,
-      caras_bonificadas: bonif || undefined,
+      caras_renta: esImpresion ? undefined : renta,
+      unidades_impresion: esImpresion ? renta : undefined,
+      caras_bonificadas: (!esImpresion && bonif) || undefined,
       flujo: numero(c.caras_flujo),
       contraflujo: numero(c.caras_contraflujo),
       tarifa_publica: numero(c.tarifa_publica),
@@ -439,7 +602,11 @@ function resumirCircuitos(caras: Fila[], cats: FilaCatorcena[], tipoPeriodo: unk
       autorizacion: pendiente ? { dg: c.autorizacion_dg, dcm: c.autorizacion_dcm } : undefined,
     };
   });
-  for (const p of [totales, ...Object.values(porPeriodo)]) p.importe = Math.round(p.importe * 100) / 100;
+  for (const p of [totales, ...Object.values(porPeriodo)]) {
+    p.importe_renta = Math.round(p.importe_renta * 100) / 100;
+    p.importe_impresion = Math.round(p.importe_impresion * 100) / 100;
+    p.importe_total = Math.round(p.importe_total * 100) / 100;
+  }
 
   return {
     totales,
@@ -470,6 +637,7 @@ const detalleCampana: HerramientaMcp = {
   description:
     'Abre una campaña por su ID: datos generales (cliente, marca, asesor, asignados, periodo, APS, notas) y el desglose de sus circuitos ' +
     '(artículo, formato, plaza, ciudades, catorcena, caras de renta y bonificadas, flujo/contraflujo, tarifa e importe), con totales y ' +
+    'Las unidades de impresión (artículos IM-) no cuentan como caras: van aparte en unidades_impresion e importe_impresion. importe_total ya es importe_renta + importe_impresion: no lo vuelvas a sumar. ' +
     'subtotales por catorcena. Úsala para preguntas sobre una campaña concreta. Si solo tienes el nombre, primero usa buscar_campanas.',
   inputSchema: SCHEMA_ID('campaña'),
   async ejecutar(args, usuario) {
@@ -480,7 +648,8 @@ const detalleCampana: HerramientaMcp = {
       circuitosDe(usuario, 'campanas', id, fila.tipo_periodo),
     ]);
     const d = det.data || {};
-    const { inversion: _inv, caras: _c, circuitos: _n, ...general } = RECORTE.campanas(fila);
+    const dir = await directorioClientes(usuario);
+    const { inversion: _inv, caras: _c, circuitos: _n, ...general } = RECORTE.campanas(fila, clienteDe(dir, fila));
     return {
       ...general,
       asignados: texto(d.asignado, 300),
@@ -500,17 +669,26 @@ const detallePropuesta: HerramientaMcp = {
   description:
     'Abre una propuesta por su ID: datos generales (cliente, marca, asesor, asignados, periodo, estatus, notas) y el desglose de sus circuitos ' +
     '(artículo, formato, plaza, ciudades, catorcena, caras de renta y bonificadas, tarifa, importe y autorizaciones pendientes), con totales y ' +
-    'subtotales por catorcena. Úsala para preguntas sobre una propuesta concreta. Si solo tienes el nombre, primero usa buscar_propuestas.',
+    'subtotales por catorcena. Las caras de los circuitos son las SOLICITADAS; "inventario" dice cuántas tienen de verdad una cara reservada ' +
+    'hoy (caras_reservadas, por estatus de reserva) y cuántas faltan. Una propuesta Liberada conserva sus circuitos y su monto pero no tiene ' +
+    'reservas. Las unidades de impresión (artículos IM-) no cuentan como caras: van aparte en unidades_impresion e importe_impresion. ' +
+    'importe_total ya es importe_renta + importe_impresion: no lo vuelvas a sumar. ' +
+    'Úsala para preguntas sobre una propuesta concreta. Si solo tienes el nombre, primero usa buscar_propuestas.',
   inputSchema: SCHEMA_ID('propuesta'),
   async ejecutar(args, usuario) {
     const id = idDe(args);
     const fila = await filaVisible(usuario, 'propuestas', id);
-    const [det, circ] = await Promise.all([
+    const [det, circ, reservas] = await Promise.all([
       apiGet<{ data: Fila }>(usuario, `/propuestas/${id}`),
       circuitosDe(usuario, 'propuestas', id, fila.tipo_periodo),
+      // Reservas vivas de la propuesta (las mismas del modal de reservas de la app).
+      apiGet<{ data: Fila[] }>(usuario, `/propuestas/${id}/reservas-modal`).then(r => r.data || []).catch(() => null),
     ]);
     const d = det.data || {};
-    const { precio: _p, caras: _c, asignados: _a, ...general } = RECORTE.propuestas(fila);
+    const dir = await directorioClientes(usuario);
+    const { inversion: _i, caras: _c, asignados: _a, ...general } = RECORTE.propuestas(fila, clienteDe(dir, fila));
+    const solicitadas = circ.totales.caras_renta + circ.totales.caras_bonificadas;
+    const deRenta = reservas ? reservas.filter(r => !/^IM-/i.test(String(r.articulo || ''))) : null;
     return {
       ...general,
       asignados: texto(fila.asignado, 300),
@@ -518,6 +696,20 @@ const detallePropuesta: HerramientaMcp = {
       notas: texto(d.notas, 300),
       campania_id: fila.campania_id,
       solicitud_id: fila.solicitud_id,
+      inventario: deRenta
+        ? {
+            caras_solicitadas: solicitadas,
+            caras_reservadas: deRenta.length,
+            caras_sin_reservar: Math.max(0, solicitadas - deRenta.length),
+            por_estatus_de_reserva: contarFilas(deRenta, r => r.estatus),
+            nota:
+              fila.status === 'Liberada'
+                ? 'Propuesta Liberada: la regla de 30 días le quitó las reservas. Las caras y el monto que muestra son lo solicitado, no inventario apartado.'
+                : sinEfecto(fila.status)
+                  ? 'Propuesta sin efecto: no tiene inventario apartado.'
+                  : 'Reservado/Bonificado = tentativas (no ocupan el espacio frente a otras propuestas). Vendido, Con Arte, Sin Arte = firmes.',
+          }
+        : undefined,
       ...circ,
     };
   },
@@ -529,22 +721,33 @@ const detalleSolicitud: HerramientaMcp = {
   description:
     'Abre una solicitud por su ID: datos generales (cliente, marca, asesor, asignados, periodo, presupuesto, estatus, notas), el desglose de ' +
     'sus circuitos (artículo, formato, plaza, catorcena, caras, tarifa, importe y autorizaciones pendientes) con totales por catorcena, ' +
-    'y sus últimos comentarios. Si solo tienes el nombre, primero usa buscar_solicitudes.',
+    'la bitácora de comentarios (compartida con su propuesta y campaña; "origen" dice desde dónde se escribió cada uno) y la bitácora de ' +
+    'Notas Dirección. Si "comentarios" viene vacío, la solicitud no tiene comentarios. ' +
+    'Las unidades de impresión (artículos IM-) no cuentan como caras: van en unidades_impresion. ' +
+    'Si solo tienes el nombre, primero usa buscar_solicitudes.',
   inputSchema: SCHEMA_ID('solicitud'),
   async ejecutar(args, usuario) {
     const id = idDe(args);
     const fila = await filaVisible(usuario, 'solicitudes', id);
-    const [det, cats] = await Promise.all([
+    const [det, cats, dir, notasDir] = await Promise.all([
       apiGet<{ data: { solicitud?: Fila; propuesta?: Fila; campania?: Fila; caras?: Fila[]; comentarios?: Fila[] } }>(usuario, `/solicitudes/${id}`),
       tablaCatorcenas(usuario),
+      directorioClientes(usuario),
+      // Bitácora de Notas Dirección; si falla no tumba el detalle.
+      apiGet<{ data: Fila[] }>(usuario, `/solicitudes/${id}/notas-direccion`).then(r => r.data || []).catch(() => null),
     ]);
     const d = det.data || {};
-    const comentarios = [...(d.comentarios || [])]
-      .sort((a, b) => String(b.creado_en).localeCompare(String(a.creado_en)))
-      .slice(0, 10)
-      .map(c => ({ autor: texto(c.autor_nombre), fecha: c.creado_en ? dia(c.creado_en) : undefined, comentario: texto(c.comentario, 400) }));
+    // Bitácora de comentarios: es UNA por solicitud y la comparten sus etapas; "origen"
+    // dice desde dónde se escribió cada uno (solicitud, propuesta, campana o tarea).
+    const todos = [...(d.comentarios || [])].sort((a, b) => String(b.creado_en).localeCompare(String(a.creado_en)));
+    const comentarios = todos.slice(0, 15).map(c => ({
+      autor: texto(c.autor_nombre),
+      fecha: c.creado_en ? dia(c.creado_en) : undefined,
+      origen: texto(c.origen),
+      comentario: texto(c.comentario, 400),
+    }));
     return {
-      ...RECORTE.solicitudes(fila),
+      ...RECORTE.solicitudes(fila, clienteDe(dir, fila)),
       asignados: texto(fila.asignado, 300),
       descripcion: texto(d.solicitud?.descripcion, 300),
       notas: texto(d.solicitud?.notas, 300),
@@ -552,7 +755,18 @@ const detalleSolicitud: HerramientaMcp = {
       propuesta_estatus: d.propuesta?.status,
       campania_id: d.campania?.id,
       ...resumirCircuitos(d.caras || [], cats, fila.tipo_periodo),
-      comentarios: comentarios.length ? comentarios : undefined,
+      // Siempre presentes: [] significa "no tiene", no "no se consultó".
+      comentarios,
+      total_comentarios: todos.length,
+      notas_direccion: notasDir === null
+        ? undefined
+        : notasDir.slice(-15).map(n => ({
+            autor: texto(n.autor_nombre),
+            rol: texto(n.autor_rol),
+            fecha: n.created_at ? dia(n.created_at) : undefined,
+            nota: texto(n.texto, 400),
+            inicial: n.origen === 'inicial' || undefined,
+          })),
     };
   },
 };
@@ -560,6 +774,18 @@ const detalleSolicitud: HerramientaMcp = {
 // ---------------------------------------------------------------------------
 // Gestor de artes (Tareas de Seguimiento de una campaña)
 // ---------------------------------------------------------------------------
+//
+// Cómo funciona el gestor, para no malinterpretar sus números:
+//  - SOLO entran las caras que ya tienen APS asignado (rsv.APS > 0). Una cara reservada
+//    sin APS no aparece en ninguna pestaña: es normal, no falta ni es error.
+//  - Dentro del gestor una cara avanza por etapas y cambia de pestaña: sin arte → con
+//    arte (en revisión / aprobado / rechazado) → impresión o programación → instalación
+//    → testigo.
+//  - "inventario-testigos" NO es una lista de testigos: son las caras ligadas a una tarea
+//    de Instalación. Testigo real = la reserva tiene imagen_testigo.
+//  - reservas.fecha_testigo se llena con la fecha de CREACIÓN de la reserva (la columna es
+//    obligatoria) y solo se vuelve fecha de testigo cuando se sube uno. Sin imagen de
+//    testigo, esa fecha no significa nada y no se reporta.
 
 const MAX_LISTA = 50;
 
@@ -572,14 +798,42 @@ const contar = (filas: Fila[], clave: (f: Fila) => unknown): Record<string, numb
   return o;
 };
 const catDe = (f: Fila) => (f.numero_catorcena && f.anio_catorcena ? `Cat ${f.numero_catorcena}/${f.anio_catorcena}` : 'sin catorcena');
+/** Una fila del gestor puede agrupar varias reservas (p. ej. un "Completo" = flujo + contraflujo). */
+const carasDe = (f: Fila) => Math.max(1, Number(f.caras_totales) || 1);
+const sumaCaras = (filas: Fila[]) => filas.reduce((s, f) => s + carasDe(f), 0);
+const tieneAps = (f: Fila) => String(f.APS ?? '').split(',').some(a => Number(a) > 0);
+const tieneTestigo = (f: Fila) => String(f.imagen_testigo ?? '').trim() !== '';
+
+// ---- tareas -----------------------------------------------------------------
+
+/**
+ * Tipos que son AVISOS del resultado de algo, no trabajo por hacer. El sistema los crea
+ * como tarea "Pendiente" (p. ej. una "Aprobación DG" cada vez que Dirección aprueba) y
+ * nada los cierra, así que se acumulan. Se cuentan aparte para que la lista de pendientes
+ * muestre solo lo que alguien tiene que atender.
+ */
+const esAviso = (tipo: string) =>
+  /^(aprobaci[oó]n|rechazo) (dg|dcm|dae)$/i.test(tipo) || /^(notificaci[oó]n|menci[oó]n en ticket|rechazo eliminaci[oó]n|recordatorio)$/i.test(tipo);
+
+const estaAbierta = (estatus: unknown) => !/atendid|aprobad|rechaz|complet|finaliz|cancel|resuel/i.test(String(estatus));
+
+/** Las de seguimiento de campaña duran lo que la campaña: su fecha límite real es el fin de la campaña. */
+const esSeguimientoCampana = (tipo: string) => /^seguimiento campaña/i.test(tipo);
+
+const diasEntre = (desde: string, hasta: string) =>
+  Math.round((new Date(`${hasta}T00:00:00Z`).getTime() - new Date(`${desde}T00:00:00Z`).getTime()) / 86_400_000);
 
 const artesCampana: HerramientaMcp = {
   name: 'artes_campana',
   title: 'Gestor de artes de una campaña',
   description:
-    'Estado del gestor de artes (Tareas de Seguimiento) de una campaña: cuántos espacios tienen arte y cuántos no, cuántos artes están ' +
-    'aprobados, rechazados o en revisión, cuántos están instalados, cuántos testigos hay, todo desglosado por catorcena, y las tareas de la ' +
-    'campaña (tipo, estatus, responsable, fecha límite). Con listar puedes pedir el listado de espacios de un grupo (hasta ' + MAX_LISTA + '). ' +
+    'Estado del gestor de artes (Tareas de Seguimiento) de una campaña. IMPORTANTE para leerlo: el gestor solo muestra las caras que ya ' +
+    'tienen APS asignado; las caras de la campaña sin APS todavía no aparecen en él (no es un error ni faltan). "cobertura" dice, por ' +
+    'catorcena, cuántas caras planeó la campaña, cuántas ya están en el gestor y cuántas esperan APS. Dentro del gestor cada cara ' +
+    'avanza por etapas: sin arte → con arte (en revisión, aprobado o rechazado) → instalación → testigo. Devuelve además el estado de ' +
+    'los artes, la instalación (caras en tarea de instalación, instaladas y con testigo real) y las tareas de la campaña: las pendientes ' +
+    'que alguien debe atender (con responsable, asignado, fecha límite y si está vencida) separadas de los avisos informativos. ' +
+    'Con listar puedes pedir el listado de caras de un grupo (hasta ' + MAX_LISTA + '). Para el significado de tipos y estatus de tarea usa glosario. ' +
     'Úsala para "cómo van los artes", "qué falta por subir", "qué tareas tiene pendientes" de una campaña concreta.',
   inputSchema: {
     type: 'object',
@@ -587,8 +841,10 @@ const artesCampana: HerramientaMcp = {
       id: { type: 'integer', minimum: 1, description: 'ID de la campaña.' },
       listar: {
         type: 'string',
-        enum: ['sin_arte', 'con_arte', 'testigos'],
-        description: 'Opcional: además del resumen, lista los espacios de ese grupo.',
+        enum: ['sin_arte', 'con_arte', 'instalacion', 'sin_aps', 'testigos'],
+        description:
+          'Opcional: además del resumen, lista las caras de ese grupo. sin_arte/con_arte = caras del gestor; instalacion = caras en tarea de ' +
+          'instalación; sin_aps = caras reservadas que aún no entran al gestor. ("testigos" equivale a "instalacion".)',
       },
       catorcena: { type: 'integer', minimum: 1, maximum: 26, description: 'Opcional, con listar: solo esa catorcena. Requiere anio.' },
       anio: { type: 'integer', description: 'Año de la catorcena.' },
@@ -599,34 +855,83 @@ const artesCampana: HerramientaMcp = {
   async ejecutar(args, usuario) {
     const id = idDe(args);
     const fila = await filaVisible(usuario, 'campanas', id);
-    const listar = args.listar ? String(args.listar) : undefined;
-    if (listar && !['sin_arte', 'con_arte', 'testigos'].includes(listar)) throw new ErrorDeUso('listar debe ser sin_arte, con_arte o testigos.');
+    let listar = args.listar ? String(args.listar) : undefined;
+    if (listar === 'testigos') listar = 'instalacion';
+    if (listar && !['sin_arte', 'con_arte', 'instalacion', 'sin_aps'].includes(listar)) {
+      throw new ErrorDeUso('listar debe ser sin_arte, con_arte, instalacion o sin_aps.');
+    }
     const c = entero(args.catorcena, 'catorcena', 1, 26);
     const a = entero(args.anio, 'anio', 2015, 2100);
     if (c !== undefined && a === undefined) throw new ErrorDeUso('Indica también el anio de la catorcena.');
 
-    const pedir = (sufijo: string) => apiGet<{ data: Fila[] }>(usuario, `/campanas/${id}/${sufijo}`).then(r => r.data || []);
-    const [conArte, sinArte, testigos, tareas] = await Promise.all([
+    const pedir = (sufijo: string, params: Record<string, string | boolean> = {}) =>
+      apiGet<{ data: Fila[] }>(usuario, `/campanas/${id}/${sufijo}`, params).then(r => r.data || []);
+    const [conArte, sinArteTodas, instalacion, tareas, circ] = await Promise.all([
       pedir('inventario-arte'),
-      pedir('inventario-sin-arte'),
+      // includeWithoutAps: trae también las caras reservadas que aún no tienen APS, para
+      // poder decir cuáles faltan por entrar al gestor (la app lo usa en el Versionario).
+      pedir('inventario-sin-arte', { includeWithoutAps: true }),
       pedir('inventario-testigos'),
       pedir('tareas'),
+      circuitosDe(usuario, 'campanas', id, fila.tipo_periodo).catch(() => null),
     ]);
+    const sinArte = sinArteTodas.filter(tieneAps); // en el gestor, sin arte
+    const sinAps = sinArteTodas.filter(f => !tieneAps(f)); // reservadas, aún fuera del gestor
 
-    const porCatorcena: Record<string, { con_arte: number; sin_arte: number; testigos: number }> = {};
-    const sumar = (filas: Fila[], k: 'con_arte' | 'sin_arte' | 'testigos') => {
-      for (const f of filas) (porCatorcena[catDe(f)] ||= { con_arte: 0, sin_arte: 0, testigos: 0 })[k] += 1;
+    // ---- cobertura: lo planeado por la campaña vs lo que ya está en el gestor ----
+    const esMensual = fila.tipo_periodo === 'mensual';
+    const enGestorPorCat: Record<string, number> = {};
+    const sinApsPorCat: Record<string, number> = {};
+    for (const f of [...conArte, ...sinArte]) enGestorPorCat[catDe(f)] = (enGestorPorCat[catDe(f)] || 0) + carasDe(f);
+    for (const f of sinAps) sinApsPorCat[catDe(f)] = (sinApsPorCat[catDe(f)] || 0) + carasDe(f);
+    const planPorCat: Record<string, number> = {};
+    if (circ && !esMensual) {
+      for (const [k, v] of Object.entries(circ.por_periodo)) planPorCat[k] = v.caras_renta + v.caras_bonificadas;
+    }
+    const ordenCat = (k: string) => {
+      const m = /^Cat (\d+)\/(\d+)/.exec(k);
+      return m ? Number(m[2]) * 100 + Number(m[1]) : 999999;
     };
-    sumar(conArte, 'con_arte'); sumar(sinArte, 'sin_arte'); sumar(testigos, 'testigos');
+    const catorcenas = [...new Set([...Object.keys(planPorCat), ...Object.keys(enGestorPorCat), ...Object.keys(sinApsPorCat)])].sort((x, y) => ordenCat(x) - ordenCat(y));
+    const porCatorcena = catorcenas.map(k => {
+      const planeadas = planPorCat[k];
+      const enGestor = enGestorPorCat[k] || 0;
+      const esperanAps = sinApsPorCat[k] || 0;
+      const estado =
+        enGestor > 0 && esperanAps === 0 && (planeadas === undefined || enGestor >= planeadas) ? 'completa en el gestor'
+          : enGestor > 0 ? 'parcial en el gestor'
+            : esperanAps > 0 ? 'reservada, sin APS: aún no aparece en el gestor'
+              : 'sin caras reservadas';
+      return { catorcena: k, caras_planeadas: planeadas, en_gestor: enGestor, reservadas_sin_aps: esperanAps || undefined, estado };
+    });
+    const fueraDelGestor = porCatorcena.filter(p => p.en_gestor === 0).map(p => p.catorcena);
 
-    const grupos: Record<string, Fila[]> = { sin_arte: sinArte, con_arte: conArte, testigos };
+    // ---- artes (solo caras del gestor) ----
+    const artesPorCat: Record<string, { con_arte: number; sin_arte: number }> = {};
+    for (const f of conArte) (artesPorCat[catDe(f)] ||= { con_arte: 0, sin_arte: 0 }).con_arte += carasDe(f);
+    for (const f of sinArte) (artesPorCat[catDe(f)] ||= { con_arte: 0, sin_arte: 0 }).sin_arte += carasDe(f);
+    const revision: Record<string, number> = {};
+    for (const f of conArte) {
+      const k = String(f.arte_aprobado ?? '').trim() || 'sin dato';
+      revision[k] = (revision[k] || 0) + carasDe(f);
+    }
+
+    // ---- instalación y testigos ----
+    const instaladas = instalacion.filter(f => Number(f.instalado));
+    const conTestigo = instalacion.filter(tieneTestigo);
+    // Caras marcadas instaladas fuera de una tarea de instalación (se ven en con_arte).
+    const idsEnTarea = new Set(instalacion.flatMap(f => String(f.rsv_ids || '').split(',')));
+    const instaladasSinTarea = conArte.filter(f => Number(f.instalado) && !String(f.rsv_ids || '').split(',').some(x => idsEnTarea.has(x)));
+
+    // ---- listado opcional ----
+    const grupos: Record<string, Fila[]> = { sin_arte: sinArte, con_arte: conArte, instalacion, sin_aps: sinAps };
     let listado: Fila | undefined;
     if (listar) {
       const filtradas = grupos[listar].filter(f => c === undefined || (Number(f.numero_catorcena) === c && Number(f.anio_catorcena) === a));
       listado = {
         grupo: listar,
-        total: filtradas.length,
-        espacios: filtradas.slice(0, MAX_LISTA).map(f => ({
+        total_caras: sumaCaras(filtradas),
+        caras: filtradas.slice(0, MAX_LISTA).map(f => ({
           codigo: texto(f.codigo_unico_display || f.codigo_unico),
           ubicacion: texto(f.ubicacion, 80),
           plaza: texto(f.plaza),
@@ -635,45 +940,308 @@ const artesCampana: HerramientaMcp = {
           tipo: texto(f.tradicional_digital),
           catorcena: catDe(f),
           articulo: texto(f.articulo),
-          aps: f.APS || undefined,
-          arte: texto(f.arte_aprobado),
-          instalado: f.instalado === undefined ? undefined : Boolean(Number(f.instalado)),
+          aps: tieneAps(f) ? f.APS : undefined,
+          arte: listar === 'sin_aps' ? undefined : texto(f.arte_aprobado),
+          instalada: f.instalado === undefined ? undefined : Boolean(Number(f.instalado)),
           motivo_rechazo: texto(f.comentario_rechazo, 200),
-          fecha_testigo: f.fecha_testigo ? dia(f.fecha_testigo) : undefined,
+          tarea_instalacion: listar === 'instalacion' ? texto(f.tarea_instalacion_estatus) : undefined,
+          // fecha_testigo solo vale si hay imagen: sin ella es la fecha en que se creó la reserva.
+          tiene_testigo: listar === 'instalacion' ? tieneTestigo(f) : undefined,
+          fecha_testigo: tieneTestigo(f) && f.fecha_testigo ? dia(f.fecha_testigo) : undefined,
         })),
-        nota: filtradas.length > MAX_LISTA ? `Se muestran ${MAX_LISTA} de ${filtradas.length}; filtra por catorcena para ver el resto.` : undefined,
+        nota: filtradas.length > MAX_LISTA ? `Se muestran ${MAX_LISTA} de ${filtradas.length} filas; filtra por catorcena para ver el resto.` : undefined,
       };
     }
 
-    const pendientes = tareas.filter(t => !/atendid|aprobad|rechaz|complet|finaliz|cancel|resuel/i.test(String(t.estatus)));
+    // ---- tareas ----
+    const hoy = hoyCdmx();
+    const finCampana = fila.fecha_fin ? dia(fila.fecha_fin) : undefined;
+    const abiertas = tareas.filter(t => estaAbierta(t.estatus));
+    const avisos = abiertas.filter(t => esAviso(String(t.tipo || '')));
+    const porAtender = abiertas.filter(t => !esAviso(String(t.tipo || '')));
+    const describir = (t: Fila) => {
+      const tipo = String(t.tipo || '');
+      const seguimiento = esSeguimientoCampana(tipo);
+      // Las de seguimiento duran lo que la campaña: su límite real es el fin de la campaña,
+      // no los 7 días con que el sistema las crea.
+      const limite = seguimiento && finCampana ? finCampana : t.fecha_fin ? dia(t.fecha_fin) : undefined;
+      const vencida = limite !== undefined && limite < hoy;
+      return {
+        id: t.id,
+        tipo: texto(tipo),
+        titulo: texto(t.titulo, 100),
+        estatus: t.estatus,
+        responsable: texto(t.responsable_nombre || t.responsable),
+        asignado: texto(t.asignado, 120),
+        sin_asignado: !String(t.asignado || '').trim() || undefined,
+        fecha_limite: limite,
+        limite_es_fin_de_campana: seguimiento && finCampana ? true : undefined,
+        vencida,
+        dias_vencida: vencida ? diasEntre(limite as string, hoy) : undefined,
+      };
+    };
+    const pendientes = porAtender.map(describir).sort((x, y) => (y.dias_vencida || 0) - (x.dias_vencida || 0));
+
     return {
-      campana: { id, nombre: texto(fila.nombre), estatus: fila.status, cliente: texto(fila.cliente_nombre), asesor: texto(fila.T0_U_Asesor) },
-      artes: {
-        espacios_con_arte: conArte.length,
-        espacios_sin_arte: sinArte.length,
-        revision_de_arte: contar(conArte, f => f.arte_aprobado),
-        instalados: conArte.filter(f => Number(f.instalado)).length,
-        testigos: testigos.length,
+      campana: { id, nombre: texto(fila.nombre), estatus: fila.status, cliente: texto(fila.cliente_nombre), asesor: texto(fila.T0_U_Asesor), fecha_fin: finCampana },
+      // Una campaña 'finalizada' no se reabre sola: si después se le agrega un periodo futuro, queda finalizada con exhibición pendiente.
+      alerta:
+        /finalizada/i.test(String(fila.status)) && finCampana !== undefined && finCampana >= hoy
+          ? 'La campaña está "finalizada" pero su fecha de fin (' + finCampana + ') aún no llega: tiene periodos vigentes o futuros. Suele pasar cuando se le agrega un periodo después de que el sistema la finalizó; el estatus no se reabre solo y hay que revisarlo en QEB.'
+          : undefined,
+      como_leer:
+        'El gestor solo incluye caras con APS asignado. Las caras de "reservadas_sin_aps" y las catorcenas de "catorcenas_fuera_del_gestor" ' +
+        'todavía no aparecen en ninguna pestaña del gestor: entrarán cuando se les asigne APS. Las cifras de artes e instalación son solo de caras que ya están en el gestor.',
+      cobertura: {
+        caras_planeadas: esMensual || !circ ? undefined : Object.values(planPorCat).reduce((s, n) => s + n, 0),
+        caras_en_gestor: sumaCaras(conArte) + sumaCaras(sinArte),
+        caras_reservadas_sin_aps: sumaCaras(sinAps),
+        catorcenas_fuera_del_gestor: fueraDelGestor,
         por_catorcena: porCatorcena,
+        nota: esMensual
+          ? 'Campaña mensual: el gestor agrupa por catorcena y la campaña por mes, así que no se compara contra lo planeado.'
+          : 'caras_planeadas = caras de renta + bonificadas de los circuitos (sin unidades de impresión). Puede diferir de las reservadas si la campaña está incompleta.',
+      },
+      artes: {
+        caras_con_arte: sumaCaras(conArte),
+        caras_sin_arte: sumaCaras(sinArte),
+        revision_de_arte: revision,
+        por_catorcena: artesPorCat,
+      },
+      instalacion: {
+        caras_en_tarea_de_instalacion: sumaCaras(instalacion),
+        por_estatus_de_tarea: (() => {
+          const o: Record<string, number> = {};
+          for (const f of instalacion) {
+            const k = String(f.tarea_instalacion_estatus ?? '').trim() || 'sin dato';
+            o[k] = (o[k] || 0) + carasDe(f);
+          }
+          return o;
+        })(),
+        caras_instaladas: sumaCaras(instaladas) + sumaCaras(instaladasSinTarea),
+        caras_con_testigo: sumaCaras(conTestigo),
+        nota:
+          'Instalada = alguien marcó la cara como instalada en el sistema. Con testigo = tiene foto de testigo cargada. ' +
+          'Si ambas están en 0 no hay registro de instalación en el sistema para esta campaña (no significa que físicamente no se instaló).',
       },
       tareas: {
         total: tareas.length,
         por_tipo_y_estatus: contar(tareas, t => `${t.tipo} · ${t.estatus}`),
-        pendientes: pendientes.slice(0, 30).map(t => ({
-          id: t.id,
-          tipo: texto(t.tipo),
-          titulo: texto(t.titulo, 100),
-          estatus: t.estatus,
-          responsable: texto(t.responsable_nombre || t.responsable),
-          asignado: texto(t.asignado, 120),
-          fecha_limite: t.fecha_fin ? dia(t.fecha_fin) : undefined,
-        })),
-        nota: pendientes.length > 30 ? `Se muestran 30 de ${pendientes.length} tareas pendientes.` : undefined,
+        pendientes_por_atender: pendientes.length,
+        vencidas: pendientes.filter(p => p.vencida).length,
+        sin_asignado: pendientes.filter(p => p.sin_asignado).length,
+        pendientes: pendientes.slice(0, 30),
+        avisos_sin_cerrar: avisos.length
+          ? {
+              total: avisos.length,
+              por_tipo: contar(avisos, t => t.tipo),
+              nota: 'Son avisos informativos del resultado de una autorización o notificación (p. ej. "Aprobación DG"). El sistema los deja "Pendiente" hasta que el usuario los cierra; no son trabajo por hacer.',
+            }
+          : undefined,
+        nota:
+          (pendientes.length > 30 ? `Se muestran 30 de ${pendientes.length} pendientes, primero las más vencidas. ` : '') +
+          'responsable = quien pidió la tarea o lleva su seguimiento; asignado = quien debe atenderla. ' +
+          'Las tareas de "Seguimiento Campaña" siguen abiertas mientras la campaña esté activa: su fecha límite aquí es el fin de la campaña. ' +
+          'El estatus "Aprobada" en una tarea no es una aprobación de la tarea: el sistema lo pone a todas las tareas de una propuesta cuando la propuesta se aprueba.',
       },
       listado,
     };
   },
 };
+
+// ---------------------------------------------------------------------------
+// Glosario
+// ---------------------------------------------------------------------------
+//
+// Fuentes: el código de qeb-Back (dónde se crea cada tarea y quién queda como
+// responsable/asignado), los estatus que existen en la tabla `tareas` y la lista de tipos
+// del manual de QEBooh. Lo marcado "por confirmar" es una lectura del código/datos que
+// falta validar con el área.
+
+const GLOSARIO_TAREAS = {
+  que_es_una_tarea:
+    'Una tarea es un pendiente o un aviso dirigido a una persona, ligado a una solicitud, propuesta o campaña. Se ven en Notificaciones y en ' +
+    'Tareas de Seguimiento de la campaña.',
+  responsable_y_asignado: {
+    responsable: 'Quien pidió la tarea o lleva su seguimiento (el dueño del pendiente).',
+    asignado: 'Quien debe atenderla o resolverla.',
+    nota:
+      'En las tareas de seguimiento y ajuste es la misma persona en ambos campos. Difieren cuando alguien le pide algo a otra área: en una ' +
+      '"Autorización DG" el responsable es quien la solicitó y el asignado es el Director. Si "asignado" viene vacío, la tarea no tiene quién la atienda.',
+  },
+  estatus_de_tarea: {
+    Pendiente: 'Creada y sin atender.',
+    Atendido: 'La persona asignada ya la atendió o resolvió.',
+    Aprobada:
+      'NO es una aprobación de la tarea. Cuando una propuesta se aprueba y pasa a campaña, el sistema marca así TODAS las tareas de esa propuesta ' +
+      '(las cierra de golpe). Por eso repite el estatus del flujo comercial.',
+    Rechazado: 'La autorización o revisión que pedía la tarea fue rechazada.',
+    Activo: 'En curso (por confirmar): se usa en impresión, recepción parcial, revisión de artes e instalaciones por rotación.',
+    Finalizada: 'Proceso terminado (por confirmar): se usa en recepción, revisión de artes, prueba de color y actividad comercial.',
+    Completado: 'Instalación o testigo completado (uso antiguo, casi sin registros).',
+    'Notificación nueva': 'Aviso que el usuario aún no abre.',
+    relacion_con_el_flujo:
+      'El estatus de una tarea es independiente del estatus de la solicitud, propuesta o campaña, salvo "Aprobada" (ver arriba). Una campaña puede ' +
+      'estar finalizada y conservar tareas "Pendiente" que nadie cerró.',
+  },
+  tareas_que_son_avisos:
+    'Aprobación DG/DCM, Rechazo DG/DCM, Rechazo Eliminación, Notificación y Mención en Ticket no son trabajo por hacer: informan un resultado. El ' +
+    'sistema crea una nueva "Pendiente" cada vez (p. ej. una "Aprobación DG" por cada aprobación de Dirección) y no cierra las anteriores, así que se acumulan.',
+  tipos: {
+    'Seguimiento Solicitud': 'Para el asesor que creó la solicitud: darle seguimiento. Se crea al crear la solicitud.',
+    'Atender Propuesta': 'Para las personas asignadas a la propuesta (Tráfico/analistas): trabajarla. Se crea al atender la solicitud.',
+    'Seguimiento Propuesta': 'Para quien creó la solicitud: seguimiento de su propuesta. Se cierra sola ("Atendido") cuando la propuesta se aprueba.',
+    'Seguimiento Campaña': 'Para cada analista asignado: dar seguimiento a la campaña mientras esté activa. El sistema la crea con límite de 7 días; su vigencia real es hasta el fin de la campaña.',
+    'Seguimiento Campaña UDC': 'Igual que la anterior, para Tráfico en campañas de aeropuerto (UDC).',
+    Seguimiento: 'Seguimiento general de un registro (por confirmar a quién va).',
+    'Ajuste Cto Cliente': 'Para el asesor comercial: la propuesta o campaña regresó a ajuste con el cliente.',
+    'Ajuste Comercial': 'Para el asesor comercial: revisar condiciones comerciales de la propuesta.',
+    'Ajuste de Caras': 'Aviso de que se modificaron caras de un circuito y hay que revisarlo (por confirmar quién la atiende).',
+    'Ajuste Inventario Bloqueado': 'Para Tráfico: un inventario asignado quedó bloqueado/no disponible y hay que sustituirlo.',
+    'Sustituir Inventario': 'Para Tráfico: reemplazar un inventario de la campaña.',
+    'Autorización DG': 'Petición al Director General para autorizar circuitos que rebasan umbrales de tarifa o caras. Responsable: quien la pide. Asignado: Director General.',
+    'Autorización DCM': 'Igual, para el Director Comercial. Si hay DG y DCM pendientes a la vez, se escala a DG.',
+    'Filtro Autorización DG': 'Paso previo: el Gerente Comercial valida antes de que llegue al Director General.',
+    'Filtro Autorización DCM': 'Paso previo del Gerente Comercial para DCM (en desuso desde nov-2026).',
+    'Aprobación DG': 'AVISO al asesor (y al gerente que filtró): Dirección General aprobó sus circuitos.',
+    'Aprobación DCM': 'AVISO al asesor: Dirección Comercial aprobó sus circuitos.',
+    'Rechazo DG': 'AVISO al asesor: Dirección General rechazó; debe corregir y reenviar.',
+    'Rechazo DCM': 'AVISO al asesor: Dirección Comercial rechazó.',
+    'Corrección Autorización': 'Para el asesor: corregir un circuito devuelto por el Gerente Comercial o Dirección.',
+    'Filtro Autorización Eliminación': 'El Gerente Comercial valida la eliminación de un circuito de campaña.',
+    'Autorización Eliminación': 'Dirección autoriza o rechaza eliminar un circuito de campaña.',
+    'Rechazo Eliminación': 'AVISO: se rechazó la eliminación del circuito.',
+    'Filtro Desposteo': 'El Gerente Comercial filtra una solicitud de desposteo (cancelar un APS).',
+    'Autorización Desposteo': 'Facturación autoriza el desposteo antes de que TI lo ejecute.',
+    'Revisión de artes': 'El analista la crea y Diseño la resuelve: aprobar o rechazar los artes.',
+    Correccion: 'Para el analista cuando Diseño rechaza un arte: corregir y volver a subir.',
+    'Prueba de Color': 'Solicitud de prueba de color de un circuito.',
+    'Seguimiento Prueba de color': 'Para analista y Dirección: seguimiento de una prueba de color enviada al proveedor.',
+    'Orden de Impresión': 'Orden para producir el material impreso (artículos de impresión).',
+    Impresión: 'Para Compradores y Operaciones: producción del material.',
+    Recepción: 'Para Operaciones de la plaza: recibir el material impreso.',
+    'Gestión de Recepción Parcial': 'Recepción del material por partes.',
+    'Programación para Tráfico': 'Para Tráfico: programar el contenido en pantallas digitales.',
+    Instalación: 'Para Operaciones de la plaza: instalar el arte en las caras indicadas. La crea el analista o Tráfico.',
+    Testigo: 'Cargar o validar la foto de testigo de la instalación (uso antiguo, casi sin registros).',
+    'Actividad Comercial': 'Actividad manual que registra el asesor (lead, propuesta o campaña).',
+    Notificación: 'AVISO informativo general.',
+    'Mención en Ticket': 'AVISO: te mencionaron en un ticket de soporte.',
+    Recordatorio: 'AVISO programado desde una acción manual del historial.',
+  },
+};
+
+const GLOSARIO_INVENTARIO = {
+  que_es_un_registro:
+    'Cada registro del inventario es UNA CARA (la superficie donde va un anuncio), no un mueble. Un mueble (un parabús, una columna) tiene ' +
+    'varias caras y cada una se vende, se bloquea y se reserva por separado.',
+  mueble_con_caras_distintas:
+    'Es correcto que dos caras del mismo mueble tengan datos distintos: una puede ser Digital (pantalla) y la otra Tradicional (impresa), ' +
+    'con distinto número de espacios, estatus o tarifa. Comparten ubicación, plaza y el número inicial del código.',
+  campos: {
+    codigo: 'Código único de la cara: número del mueble + cara + plaza (p. ej. 1054_Flujo_Ciudad de México).',
+    formato: 'El mueble: PARABUS, COLUMNA, MUPIS, MULTISERVICIO, UNIPOLAR, etc.',
+    cara: 'Flujo = de frente al sentido del tránsito; Contraflujo = de espaldas. Flujo2 / Contraflujo2 = segunda cara del mismo lado.',
+    tipo: 'Tradicional = anuncio impreso. Digital = pantalla.',
+    espacios:
+      'Lugares vendibles de la cara. Tradicional: 1 (un solo anuncio por periodo). Digital: son los SPOTS de la pantalla, que rotan anuncios ' +
+      'de varios clientes (normalmente 13 o 20).',
+    circuito_digital: 'CTO 1 a CTO 5: paquete de pantallas digitales al que pertenece la cara. Solo lo tienen las digitales.',
+    sentido: 'Dirección de la vialidad donde está: N-S, S-N, P-O (poniente a oriente), O-P.',
+    isla: 'SI/NO: si el parabús es de tipo isla (por confirmar la definición exacta con Operaciones).',
+    nse: 'Nivel socioeconómico de la zona: AB, ABC, ABC+, C, CD, CDE, D, DE.',
+    tarifa_publica: 'Precio de lista de la cara por periodo.',
+    plaza_y_municipio: 'Plaza = ciudad comercial (GUADALAJARA, LEÓN…). El municipio es la demarcación dentro de la plaza.',
+  },
+  estatus: {
+    Disponible: 'La cara se puede vender. No dice si está libre en una fecha: eso es la ocupación por reservas.',
+    'Bloqueado / No Disponible': 'Sacada de la venta temporalmente (mismo estatus con dos nombres; "No Disponible" es el nuevo). Puede tener vigencia.',
+    Inhabilitado: 'Sacada de la venta sin fecha de regreso.',
+    Inactivo: 'Dada de baja del inventario.',
+  },
+  estatus_vs_ocupacion:
+    'El estatus es administrativo. La ocupación (libre u ocupada por una campaña en una catorcena) sale de las reservas: ocupan las vendidas y ' +
+    'las bloqueadas por Tráfico; las tentativas de propuestas no ocupan. Las digitales no se agotan: rotan spots.',
+};
+
+const GLOSARIO_AUTORIZACIONES = {
+  que_son:
+    'Algunos circuitos necesitan el visto bueno de Dirección antes de avanzar. La autorización es POR CIRCUITO, no por solicitud completa.',
+  quien_autoriza: {
+    DG: 'Dirección General. Antes de llegar al Director General pasa por un filtro del Gerente Comercial.',
+    DCM: 'Dirección Comercial.',
+    escalamiento: 'Si un mismo registro tiene circuitos para DG y para DCM, todos se mandan a DG.',
+  },
+  que_la_dispara: [
+    'Tarifa efectiva (importe entre caras totales, incluidas las bonificadas) dentro de los rangos de la tabla de criterios: un descuento o una bonificación alta bajan la tarifa efectiva.',
+    'Número de caras del circuito dentro de los rangos de la tabla de criterios.',
+    'Número impar de caras (renta + bonificadas): va a DCM, salvo kioscos y digitales.',
+    'Artículos de cortesía (CT-) e intercambio (IN-): siempre a DCM.',
+    'Artículos especiales (ESP-/ES-) sin tarifa: a DCM.',
+  ],
+  que_no_la_requiere: 'Bonificaciones (BF-/CF-), impresión (IM-) y todo lo de aeropuerto (UDC).',
+  umbrales:
+    'Los rangos de tarifa y de caras no son fijos: dependen del formato, del tipo (Tradicional/Digital) y de la plaza (Ciudad de México, Guadalajara, ' +
+    'Monterrey, otras) y se configuran en la tabla de criterios de autorización de QEB.',
+  estados_de_un_circuito: {
+    aprobado: 'Autorizado, o nunca necesitó autorización (no existe un valor "no requiere").',
+    pendiente: 'Esperando la decisión de Dirección.',
+    rechazado: 'Dirección lo rechazó; el asesor debe corregirlo y reenviarlo.',
+    correccion: 'El Gerente Comercial lo devolvió en el filtro para que el asesor lo corrija.',
+  },
+  en_los_resultados:
+    'El campo "autorizacion" de búsquedas y detalles cuenta circuitos: pendientes_dg, pendientes_dcm, en_correccion y rechazados. Si no aparece, todos están aprobados.',
+  que_bloquea: {
+    atender_la_solicitud: 'No se puede atender con circuitos pendientes, rechazados o en corrección.',
+    reservar_inventario: 'No se puede asignar inventario a un circuito pendiente.',
+    pase_a_ventas: 'No se puede poner "Pase a ventas" ni aprobar la propuesta con circuitos pendientes, rechazados o en corrección.',
+    asignar_aps: 'No se puede asignar APS a un circuito que no esté aprobado.',
+    rechazar_o_cancelar: 'Con circuitos pendientes tampoco se puede rechazar ni cancelar: primero hay que resolver la autorización.',
+  },
+};
+
+const glosario: HerramientaMcp = {
+  name: 'glosario',
+  title: 'Glosario de QEB',
+  description:
+    'Significados que no se deducen de los datos. tema "tareas": qué es cada tipo de tarea y quién la atiende, qué significa cada estatus de ' +
+    'tarea y cómo se relaciona con el estatus de la propuesta o campaña, y la diferencia entre responsable y asignado. tema "inventario": ' +
+    'qué es cada campo de una cara (espacios/spots, circuito digital, cara, sentido, isla), los estatus y por qué dos caras del mismo mueble ' +
+    'pueden diferir. tema "autorizaciones": qué son DG y DCM, qué circuitos requieren autorización, sus estados y qué bloquean (atender, ' +
+    'reservar, pase a ventas, APS). Úsalo antes de interpretar tareas, inventario o autorizaciones, o cuando pregunten "qué significa" algo.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      tema: { type: 'string', enum: ['tareas', 'inventario', 'autorizaciones'] },
+      tipo: { type: 'string', description: 'Opcional, solo con tema "tareas": un tipo de tarea concreto, p. ej. "Aprobación DG".' },
+    },
+    required: ['tema'],
+    additionalProperties: false,
+  },
+  async ejecutar(args) {
+    if (String(args.tema) === 'inventario') return GLOSARIO_INVENTARIO;
+    if (String(args.tema) === 'autorizaciones') return GLOSARIO_AUTORIZACIONES;
+    if (String(args.tema) !== 'tareas') throw new ErrorDeUso('Temas disponibles: tareas, inventario, autorizaciones.');
+    const pedido = texto(args.tipo, 80);
+    if (pedido) {
+      const n = normalizar(pedido);
+      const hallados = Object.entries(GLOSARIO_TAREAS.tipos).filter(([k]) => normalizar(k) === n || normalizar(k).includes(n));
+      if (hallados.length === 0) {
+        throw new ErrorDeUso(`No tengo documentado el tipo "${pedido}". Tipos documentados: ${Object.keys(GLOSARIO_TAREAS.tipos).join(', ')}.`);
+      }
+      return {
+        tipos: Object.fromEntries(hallados),
+        estatus_de_tarea: GLOSARIO_TAREAS.estatus_de_tarea,
+        responsable_y_asignado: GLOSARIO_TAREAS.responsable_y_asignado,
+      };
+    }
+    return {
+      ...GLOSARIO_TAREAS,
+      nota: 'Lo marcado "por confirmar" es una lectura del código y de los datos que falta validar con el área.',
+    };
+  },
+};
+
 
 // ---------------------------------------------------------------------------
 // Inventarios
@@ -698,6 +1266,32 @@ function exigirInventario(usuario: UsuarioMcp): void {
   }
 }
 
+/**
+ * Plaza y municipio se capturaron con formas distintas ("LEÓN" / "León", "COYOACAN" /
+ * "COYOACÁN"). La base las trata como iguales al filtrar (su collation ignora mayúsculas y
+ * acentos), pero al mostrarlas o agruparlas aquí salían como lugares distintos.
+ */
+const lugar = (v: unknown) => texto(v)?.replace(/\s+/g, ' ').toUpperCase();
+
+/** Etiqueta única por lugar: la forma más frecuente y, en empate, la que lleva acento. */
+function etiquetasDeLugar(filas: Fila[], campo: string): (f: Fila) => string {
+  const formas = new Map<string, Map<string, number>>();
+  for (const f of filas) {
+    const v = lugar(f[campo]);
+    if (!v) continue;
+    const k = normalizar(v);
+    const m = formas.get(k) || new Map<string, number>();
+    m.set(v, (m.get(v) || 0) + 1);
+    formas.set(k, m);
+  }
+  const acento = (s: string) => (/[ÁÉÍÓÚÑ]/.test(s) ? 1 : 0);
+  const canon = new Map<string, string>();
+  for (const [k, m] of formas) {
+    canon.set(k, [...m.entries()].sort((a, b) => b[1] - a[1] || acento(b[0]) - acento(a[0]))[0][0]);
+  }
+  return f => canon.get(normalizar(String(f[campo] ?? ''))) || 'sin dato';
+}
+
 const recorteInventario = (f: Fila) => ({
   id: f.id,
   codigo: texto(f.codigo_unico),
@@ -705,12 +1299,12 @@ const recorteInventario = (f: Fila) => ({
   formato: texto(f.mueble),
   cara: texto(f.tipo_de_cara),
   tipo: texto(f.tradicional_digital),
-  plaza: texto(f.plaza),
-  municipio: texto(f.municipio),
+  plaza: lugar(f.plaza),
+  municipio: lugar(f.municipio),
   estado: texto(f.estado),
   nse: texto(f.nivel_socioeconomico),
   estatus: texto(f.estatus),
-  circuito: texto(f.cto),
+  circuito_digital: texto(f.cto),
 });
 
 const buscarInventario: HerramientaMcp = {
@@ -719,8 +1313,11 @@ const buscarInventario: HerramientaMcp = {
   description:
     'Busca espacios publicitarios (caras de muebles) en el inventario de QEB por texto (código o ubicación), plaza, formato, ' +
     'tipo (Tradicional o Digital) o estatus (Disponible, Bloqueado/No Disponible, Inhabilitado, Inactivo). Devuelve hasta ' + POR_PAGINA +
-    ' por página. Ojo: "Disponible" aquí es el estatus administrativo del espacio, NO si está libre u ocupado por una campaña en una catorcena. ' +
-    'Para saber cuántos hay por plaza o formato usa resumen_inventario.',
+    ' por página. Cada registro es UNA CARA: un mismo mueble tiene varias caras (Flujo, Contraflujo) y cada una puede ser de tipo distinto ' +
+    '(una Digital y otra Tradicional), con su propio estatus. La búsqueda por texto también encuentra por municipio. ' +
+    'Ojo: "Disponible" aquí es el estatus administrativo de la cara, NO si está libre u ocupada por una campaña en una catorcena: ' +
+    'para eso usa disponibilidad_inventario (por plaza y catorcena) u ocupacion_cara (una cara). ' +
+    'Para saber cuántos hay por plaza, formato o tipo usa resumen_inventario.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -785,57 +1382,149 @@ const resumenInventario: HerramientaMcp = {
   name: 'resumen_inventario',
   title: 'Resumen de inventario',
   description:
-    'Totales del inventario de QEB: cuántos espacios hay en total, cuántos disponibles y cuántos bloqueados, y el conteo por formato y por plaza. ' +
-    'Úsala para "cuántos parabuses hay", "cuánto inventario tenemos en Guadalajara" y preguntas de volumen.',
-  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  async ejecutar(_args, usuario) {
+    'Totales del inventario de QEB (cada unidad es una cara): cuántas hay en total, por tipo (Tradicional / Digital), por estatus ' +
+    'administrativo (Disponible, Bloqueado/No Disponible, Inhabilitado, Inactivo; la suma da el total), por formato y por plaza. ' +
+    'Opcionalmente se acota a una plaza, un formato o un tipo (p. ej. digitales de Guadalajara por formato). ' +
+    'Úsala para "cuántos parabuses hay", "cuántas pantallas digitales tenemos", "cuánto inventario hay en Guadalajara" y preguntas de volumen. ' +
+    'No dice cuántas están libres u ocupadas por campañas: para eso usa disponibilidad_inventario.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      plaza: { type: 'string', description: 'Opcional: solo esa plaza.' },
+      formato: { type: 'string', description: 'Opcional: solo ese formato o mueble (PARABUS, COLUMNA…).' },
+      tipo: { type: 'string', enum: ['Tradicional', 'Digital'], description: 'Opcional: solo ese tipo.' },
+    },
+    additionalProperties: false,
+  },
+  async ejecutar(args, usuario) {
     exigirInventario(usuario);
-    const r = await apiGet<{ data: Fila }>(usuario, '/inventarios/stats');
+    const plaza = args.plaza ? elegir(String(args.plaza), await catalogoInventario(usuario, 'plazas'), 'plaza') : undefined;
+    const formato = args.formato ? elegir(String(args.formato), await catalogoInventario(usuario, 'tipos'), 'formato') : undefined;
+    const tipo = args.tipo ? elegir(String(args.tipo), ['Tradicional', 'Digital'], 'tipo') : undefined;
+    const base = { plaza, tipo: formato, tradicional: tipo };
+    // /inventarios/stats no desglosa Inhabilitado ni Inactivo (su "bloqueados" los mezcla) ni
+    // el tipo, así que esos conteos salen del listado (limit=1: solo interesa el total).
+    const contarCon = (extra: Record<string, string>) =>
+      apiGet<{ pagination?: { total?: number } }>(usuario, '/inventarios', { ...base, ...extra, limit: 1, page: 1 })
+        .then(x => Number(x.pagination?.total) || 0)
+        .catch(() => undefined);
+    const [r, disponibles, bloqueados, inhabilitados, inactivos, tradicionales, digitales] = await Promise.all([
+      apiGet<{ data: Fila }>(usuario, '/inventarios/stats', base),
+      contarCon({ estatus: 'Disponible' }),
+      contarCon({ estatus: 'Bloqueado' }),
+      contarCon({ estatus: 'Inhabilitado' }),
+      contarCon({ estatus: 'Inactivo' }),
+      tipo && tipo !== 'Tradicional' ? Promise.resolve(0) : contarCon({ tradicional: 'Tradicional' }),
+      tipo && tipo !== 'Digital' ? Promise.resolve(0) : contarCon({ tradicional: 'Digital' }),
+    ]);
     const d = r.data || {};
-    const mapa = (lista: unknown, clave: string) =>
-      Object.fromEntries((Array.isArray(lista) ? lista : []).map((x: Fila) => [String(x[clave] ?? 'sin dato'), Number(x.cantidad) || 0]));
+    // Las llaves se homologan (mayúsculas) y se suman: "LEÓN" y "León" son la misma plaza.
+    const mapa = (lista: unknown, clave: string) => {
+      const o: Record<string, number> = {};
+      for (const x of Array.isArray(lista) ? (lista as Fila[]) : []) {
+        const k = lugar(x[clave]) || 'SIN DATO';
+        o[k] = (o[k] || 0) + (Number(x.cantidad) || 0);
+      }
+      return o;
+    };
+    const total = Number(d.total) || 0;
+    const partes = [disponibles, bloqueados, inhabilitados, inactivos];
+    const suma = partes.every(x => x !== undefined) ? (partes as number[]).reduce((a, b) => a + b, 0) : undefined;
+    const sinTipo = tradicionales !== undefined && digitales !== undefined ? total - tradicionales - digitales : undefined;
     return {
-      total: d.total,
-      disponibles: d.disponibles,
-      bloqueados: d.bloqueados,
+      filtros: plaza || formato || tipo ? { plaza, formato, tipo } : undefined,
+      total,
+      por_tipo: {
+        Tradicional: tradicionales,
+        Digital: digitales,
+        sin_tipo_capturado: sinTipo ? sinTipo : undefined,
+      },
+      por_estatus: {
+        Disponible: disponibles ?? d.disponibles,
+        'Bloqueado (No Disponible)': bloqueados,
+        Inhabilitado: inhabilitados,
+        Inactivo: inactivos,
+      },
+      cuadra: suma === undefined ? undefined : suma === total,
       por_formato: mapa(d.porTipo, 'tipo'),
       por_plaza: mapa(d.porPlaza, 'plaza'),
-      nota: 'Disponibles/bloqueados es el estatus administrativo del espacio, no su ocupación por campañas.',
+      nota:
+        'Se cuentan caras, no muebles. Una cara digital tiene varios spots (ver "espacios" en detalle_inventario), pero aquí cuenta como una. ' +
+        'El estatus es administrativo (si la cara se puede vender), no su ocupación por campañas; para eso usa disponibilidad_inventario.',
     };
   },
 };
 
+const ESTATUS_CON_BLOQUEO = /bloquead|no disponible|inhabilitad/i;
+
 const detalleInventario: HerramientaMcp = {
   name: 'detalle_inventario',
-  title: 'Detalle de un espacio de inventario',
+  title: 'Detalle de una cara de inventario',
   description:
-    'Ficha de un espacio del inventario por su ID: código, ubicación y cruces, plaza, municipio, formato, cara, medidas, tipo, ' +
-    'nivel socioeconómico, coordenadas, estatus y, si está bloqueado, el tipo y la vigencia del bloqueo. ' +
-    'El ID sale de buscar_inventario.',
+    'Ficha de una cara del inventario por su ID (sale de buscar_inventario). Campos: codigo; ubicacion y entre_calles; plaza, municipio, ' +
+    'estado y codigo_postal; formato (el mueble: PARABUS, COLUMNA…); cara (Flujo = de frente al sentido del tránsito, Contraflujo = de ' +
+    'espaldas; Flujo2/Contraflujo2 = segunda cara del mismo lado); tipo (Tradicional = impreso, Digital = pantalla); espacios (lugares ' +
+    'vendibles de la cara: 1 en tradicional; en digital son los SPOTS que rotan en la pantalla, normalmente 13 o 20); circuito_digital ' +
+    '(CTO 1 a 5: paquete de pantallas digitales al que pertenece; solo digitales); sentido (dirección de la vialidad: N-S, S-N, P-O, O-P); ' +
+    'isla (SI/NO: el parabús es de tipo isla); medidas_m (ancho x alto en metros); nse (nivel socioeconómico de la zona); tarifa_publica ' +
+    '(precio de lista); coordenadas; estatus (administrativo). Si la cara está bloqueada trae "bloqueo": tipo, vigencia si se capturó, y ' +
+    'quién y cuándo la bloqueó. "otras_caras_del_mueble" lista las demás caras del mismo mueble, que pueden ser de otro tipo o estatus.',
   inputSchema: SCHEMA_ID('cara de inventario'),
   async ejecutar(args, usuario) {
     exigirInventario(usuario);
     const id = idDe(args);
     const r = await apiGet<{ data: Fila }>(usuario, `/inventarios/${id}`);
     const f = r.data || {};
+
+    // El tipo de un bloqueo ya aplicado vive en `estatus`; bloqueo_tipo solo se llena mientras
+    // el bloqueo está PROGRAMADO (fecha de inicio futura). La vigencia es opcional: sin fechas
+    // el bloqueo es indefinido. Quién y cuándo sale del historial de la cara.
+    const bloqueada = ESTATUS_CON_BLOQUEO.test(String(f.estatus || ''));
+    const programado = !bloqueada && Boolean(f.bloqueo_tipo);
+    const prefijo = String(f.codigo_unico || '').split('_')[0];
+    const [acciones, hermanas] = await Promise.all([
+      bloqueada || programado
+        ? apiGet<{ data: Fila[] }>(usuario, `/inventarios/${id}/acciones`, { limit: 200 }).then(x => x.data || []).catch(() => [])
+        : Promise.resolve([] as Fila[]),
+      prefijo
+        ? apiGet<{ data: Fila[] }>(usuario, '/inventarios', { search: `${prefijo}_`, limit: 30, page: 1 }).then(x => x.data || []).catch(() => [])
+        : Promise.resolve([] as Fila[]),
+    ]);
+    const evento = acciones
+      .filter(a => a.tipo_evento === 'inventario' && ESTATUS_CON_BLOQUEO.test(String(a.accion || '')) && !/desbloque/i.test(String(a.accion || '')))
+      .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)))[0];
+    const desde = f.bloqueo_fecha_inicio ? dia(f.bloqueo_fecha_inicio) : undefined;
+    const hasta = f.bloqueo_fecha_fin ? dia(f.bloqueo_fecha_fin) : undefined;
+
+    const otras = hermanas
+      .filter(h => Number(h.id) !== id && String(h.codigo_unico || '').split('_')[0] === prefijo && normalizar(String(h.plaza || '')) === normalizar(String(f.plaza || '')))
+      .slice(0, 8)
+      .map(h => ({ id: h.id, codigo: texto(h.codigo_unico), cara: texto(h.tipo_de_cara), tipo: texto(h.tradicional_digital), estatus: texto(h.estatus) }));
+
     return {
       ...recorteInventario(f),
       codigo_postal: f.cp || undefined,
       entre_calles: [f.entre_calle_1, f.entre_calle_2].filter(Boolean).join(' y ') || undefined,
       sentido: texto(f.sentido),
-      orientacion: texto(f.orientacion),
       medidas_m: f.ancho && f.alto ? `${f.ancho} x ${f.alto}` : undefined,
       espacios: numero(f.total_espacios),
+      espacios_son: f.tradicional_digital === 'Digital' ? 'spots de la pantalla digital' : undefined,
       isla: texto(f.isla),
       tarifa_publica: numero(f.tarifa_publica),
       coordenadas: f.latitud && f.longitud ? { lat: f.latitud, lng: f.longitud } : undefined,
-      bloqueo: f.bloqueo_tipo
+      bloqueo: bloqueada || programado
         ? {
-            tipo: f.bloqueo_tipo,
-            desde: f.bloqueo_fecha_inicio ? dia(f.bloqueo_fecha_inicio) : undefined,
-            hasta: f.bloqueo_fecha_fin ? dia(f.bloqueo_fecha_fin) : undefined,
+            tipo: programado ? f.bloqueo_tipo : f.estatus,
+            situacion: programado ? 'programado: aún no aplica' : 'vigente',
+            desde,
+            hasta,
+            vigencia: desde || hasta ? undefined : 'Sin vigencia capturada: bloqueo indefinido, hasta que alguien lo habilite a mano.',
+            bloqueado_por: texto(evento?.usuario_nombre || /^(.+?) (?:bloque|inhabilit|marc)/i.exec(String(evento?.detalles || ''))?.[1], 80),
+            fecha_del_bloqueo: evento?.fecha ? fechaHoraMx(evento.fecha, 'Inventario', '') : undefined,
+            detalle: texto(evento?.detalles, 200),
           }
         : undefined,
+      otras_caras_del_mueble: otras.length ? otras : undefined,
     };
   },
 };
@@ -940,7 +1629,8 @@ const disponibilidadInventario: HerramientaMcp = {
     '"Asignar inventario". Filtra por formato, tipo (Tradicional/Digital) y NSE, y desglosa por NSE, municipio y flujo/contraflujo. ' +
     'Ocupada = tiene reserva vendida o bloqueada por Tráfico en esas fechas; las reservas tentativas de propuestas ("Reservado", ' +
     '"Bonificado") NO ocupan, pero se informa cuántas caras libres las tienen. Las digitales rotan anuncios: siempre aparecen libres. ' +
-    'Con varias catorcenas, "libre" es libre en TODO el rango. Es una foto del momento: preséntala como orientativa.',
+    'Con varias catorcenas, "libre" es libre en TODO el rango. Sin formato, desglosa también por formato. ' +
+    'Es la herramienta para "qué hay disponible en tal plaza en tal catorcena". Es una foto del momento: preséntala como orientativa.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -1011,8 +1701,9 @@ const disponibilidadInventario: HerramientaMcp = {
         libres_con_reserva_tentativa: libresTrad.filter(f => Number(f.reservas_tentativas_count) > 0).length,
       },
       digitales: digitales ? { total: digitales, nota: 'Rotan anuncios: siempre disponibles, no compiten por espacio.' } : undefined,
+      por_formato: formato ? undefined : desglose(f => f.mueble, 15),
       por_nse: desglose(f => f.nivel_socioeconomico, 10),
-      por_municipio: desglose(f => f.municipio, 15),
+      por_municipio: desglose(etiquetasDeLugar(todasTrad, 'municipio'), 15),
       por_flujo: desglose(f => f.tipo_de_cara, 4),
       ejemplos_libres: libresTrad.slice(0, 8).map(f => ({ id: f.id, codigo: f.codigo_unico, ubicacion: texto(f.ubicacion, 70), nse: f.nivel_socioeconomico })),
       nota:
@@ -1090,6 +1781,205 @@ const ocupacionCara: HerramientaMcp = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// Historial de una solicitud / propuesta / campaña
+// ---------------------------------------------------------------------------
+//
+// Sale de la tabla `historial`, la misma que alimenta las pestañas de historial de la
+// app. Una solicitud, su propuesta y su campaña comparten línea de tiempo: cada entrada
+// dice en qué etapa ocurrió (tipo), qué pasó (accion) y, en `detalles` (JSON), quién lo
+// hizo y los cambios con su antes/después.
+//
+// Dos cuidados al leerla:
+//  1. Los endpoints traen TODO lo que tenga ese ref_id, de cualquier tipo. Un inventario,
+//     una tarea o un ticket con el mismo número se colarían, así que aquí se filtra a los
+//     tipos del flujo comercial.
+//  2. La hora: casi todo se guarda en UTC, pero la creación de la solicitud se guarda en
+//     hora de México (getMexicoDate). Se normaliza todo a hora de México; el orden real es
+//     el del id, no el de fecha_hora.
+
+const HISTORIAL_POR_PAGINA = 40;
+
+const esTipoComercial = (tipo: string) =>
+  /^(solicitud|propuesta|campaña|campana|arte|arte tradicional|arte digital|instalación|instalacion|desposteo)$/i.test(tipo) ||
+  /^autorizacion_/i.test(tipo);
+
+function etapaDe(tipo: string): string {
+  const t = tipo.toLowerCase();
+  if (t === 'solicitud' || t.endsWith('_solicitud')) return 'solicitud';
+  if (t === 'propuesta' || t.endsWith('_propuesta')) return 'propuesta';
+  if (t === 'campaña' || t === 'campana' || t.endsWith('_campana') || t.startsWith('arte') || t.startsWith('instalaci') || t === 'desposteo') return 'campaña';
+  return 'autorización';
+}
+
+type CategoriaHistorial = 'estatus' | 'circuitos' | 'autorizacion' | 'reservas' | 'aps' | 'artes' | 'comentarios' | 'general';
+
+function categoriaDe(tipo: string, accion: string): CategoriaHistorial {
+  const t = tipo.toLowerCase();
+  const a = accion.toLowerCase();
+  // Antes que "circuito": las pruebas de color lo mencionan ("...para circuito #123") y son de artes.
+  if (t.startsWith('arte') || a.includes('prueba de color') || t.startsWith('instalaci')) return 'artes';
+  // Por tipo primero: "solicitó autorización DG — 1 circuito(s)" es una autorización, no un cambio de circuito.
+  if (t.startsWith('autorizacion_nueva_cara') || t.startsWith('autorizacion_cambio')) return 'circuitos';
+  if (t.startsWith('autorizacion_')) return 'autorizacion';
+  if (a.includes('circuito')) return 'circuitos';
+  if (a === 'cambio de estado') return 'estatus';
+  if (a.includes('reserva')) return 'reservas';
+  if (a.includes('aps')) return 'aps';
+  if (a.startsWith('comentó') || a.startsWith('comento')) return 'comentarios';
+  return 'general';
+}
+
+const fmtMx = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+
+/** fecha_hora → "AAAA-MM-DD HH:MM" en hora de México. */
+function fechaHoraMx(iso: unknown, tipo: string, accion: string): string | undefined {
+  if (!iso) return undefined;
+  const s = String(iso);
+  // Única entrada que ya viene en hora de México (solicitudes.controller.create).
+  if (tipo === 'Solicitud' && accion === 'Creacion') return s.slice(0, 16).replace('T', ' ');
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s.slice(0, 16).replace('T', ' ');
+  return fmtMx.format(d).replace(', ', ' ').replace(/^(\d{4}-\d{2}-\d{2}) 24:/, '$1 00:');
+}
+
+const dinero = (v: unknown) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? `$${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}` : undefined;
+};
+
+/** Resume el JSON de `detalles` en usuario, cambios (antes/después) y un texto corto. */
+function leerDetalles(crudo: unknown): { usuario?: string; cambios?: Fila[]; detalle?: string } {
+  if (crudo === null || crudo === undefined || crudo === '') return {};
+  let d: Fila;
+  try {
+    d = typeof crudo === 'string' ? JSON.parse(crudo) : (crudo as Fila);
+  } catch {
+    return { detalle: texto(crudo, 300) }; // texto libre ("Se ha creado la propuesta.")
+  }
+  if (!d || typeof d !== 'object') return { detalle: texto(crudo, 300) };
+
+  const cambios = Array.isArray(d.cambios) && d.cambios.length
+    ? d.cambios.slice(0, 12).map((c: Fila) => ({
+        campo: texto(c.label || c.campo, 60),
+        circuito: texto(c.articulo, 40),
+        antes: texto(c.antes, 160) ?? '',
+        despues: texto(c.despues, 160) ?? '',
+      }))
+    : undefined;
+
+  const partes: string[] = [];
+  const art = (x: Fila) => [x.articulo, x.formato, x.catorcena].filter(Boolean).join(' ');
+  if (d.cara) partes.push(`Circuito ${d.cara.articulo}: ${d.cara.caras} caras, ${dinero(d.cara.costo)}, tarifa ${dinero(d.cara.tarifa_publica)}`);
+  if (Array.isArray(d.caras_eliminadas) && d.caras_eliminadas.length) {
+    partes.push(`Circuitos eliminados: ${d.caras_eliminadas.slice(0, 8).map((x: Fila) => `${x.articulo} (${x.caras ?? '?'} caras)`).join(', ')}`);
+  }
+  if (Array.isArray(d.circuitos) && d.circuitos.length) partes.push(`Circuitos: ${d.circuitos.slice(0, 8).map(art).join(', ')}`);
+  if (d.reservas_eliminadas !== undefined) partes.push(`${d.reservas_eliminadas} reserva(s) eliminada(s)`);
+  if (d.reservas_creadas !== undefined) partes.push(`${d.reservas_creadas} reserva(s) creada(s)`);
+  if (d.direccion) partes.push(`Autorización ${d.direccion}: ${Array.isArray(d.caras) ? d.caras.length : '?'} circuito(s)` +
+    (Array.isArray(d.caras) && d.caras.length ? ` (${[...new Set(d.caras.map((x: Fila) => x.articulo))].slice(0, 6).join(', ')})` : ''));
+  if (d.carasAprobadas !== undefined) partes.push(`${d.carasAprobadas} circuito(s) aprobado(s)`);
+  if (d.motivo) partes.push(`Motivo: ${texto(d.motivo, 200)}`);
+  if (d.comentario) partes.push(`Comentario: ${texto(d.comentario, 200)}`);
+  if (d.comentarioPreview) partes.push(`"${texto(d.comentarioPreview, 200)}"`);
+  if (Array.isArray(d.apsPosteados) && d.apsPosteados.length) partes.push(`APS: ${d.apsPosteados.slice(0, 10).join(', ')}`);
+  if (Array.isArray(d.cambios) && d.cambios.length > 12) partes.push(`(${d.cambios.length - 12} cambio(s) más)`);
+
+  return {
+    usuario: texto(d.usuario || d.aprobadorNombre || d.aprobadoPor || d.rechazadoPor, 80),
+    cambios,
+    detalle: partes.length ? texto(partes.join('. '), 500) : undefined,
+  };
+}
+
+const historial: HerramientaMcp = {
+  name: 'historial',
+  title: 'Historial de un registro',
+  description:
+    'Línea de tiempo de una solicitud, propuesta o campaña: quién hizo qué y cuándo. Incluye cambios de estatus, altas, cambios y ' +
+    'bajas de circuitos (con el valor de antes y después), solicitudes y resoluciones de autorización (DG/DCM), reservas, APS, artes y ' +
+    'comentarios. Una solicitud, su propuesta y su campaña comparten el mismo historial; cada entrada dice en qué etapa ocurrió. ' +
+    'Úsala para "qué le cambiaron", "quién la aprobó", "cuándo pasó a tal estatus" o "por qué bajó la inversión". ' +
+    `Devuelve ${HISTORIAL_POR_PAGINA} entradas por página, de la más reciente a la más antigua; con categoria o etapa se acota.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      modulo: { type: 'string', enum: ['solicitudes', 'propuestas', 'campanas'], description: 'De qué es el ID.' },
+      id: { type: 'integer', minimum: 1, description: 'ID del registro (el que devuelven las búsquedas).' },
+      categoria: {
+        type: 'string',
+        enum: ['estatus', 'circuitos', 'autorizacion', 'reservas', 'aps', 'artes', 'comentarios', 'general'],
+        description: 'Opcional: solo ese tipo de evento. "general" = creación, ediciones y reasignaciones.',
+      },
+      etapa: { type: 'string', enum: ['solicitud', 'propuesta', 'campaña'], description: 'Opcional: solo lo ocurrido en esa etapa.' },
+      pagina: { type: 'integer', minimum: 1 },
+    },
+    required: ['modulo', 'id'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, usuario) {
+    const modulo = String(args.modulo) as Modulo;
+    if (!NOMBRE[modulo]) throw new ErrorDeUso('modulo debe ser solicitudes, propuestas o campanas.');
+    const id = idDe(args);
+    const pagina = entero(args.pagina, 'pagina', 1, 10000) ?? 1;
+    const categoria = args.categoria ? String(args.categoria) : undefined;
+    const etapa = args.etapa ? String(args.etapa).toLowerCase().replace('campana', 'campaña') : undefined;
+    await filaVisible(usuario, modulo, id);
+
+    const lista = (x: unknown): Fila[] => (Array.isArray(x) ? x : Array.isArray((x as Fila)?.historial) ? (x as Fila).historial : []);
+    let crudo: Fila[];
+    if (modulo === 'solicitudes') {
+      // El detalle de la solicitud solo trae sus propias entradas; la línea completa
+      // (propuesta y campaña incluidas) cuelga del id de su propuesta.
+      const det = await apiGet<{ data: { propuesta?: Fila; historial?: Fila[] } }>(usuario, `/solicitudes/${id}`);
+      const pid = Number(det.data?.propuesta?.id);
+      crudo = pid ? lista((await apiGet<{ data: unknown }>(usuario, `/propuestas/${pid}/historial`)).data) : [];
+      if (crudo.length === 0) crudo = det.data?.historial || [];
+    } else {
+      crudo = lista((await apiGet<{ data: unknown }>(usuario, `/${modulo}/${id}/historial`)).data);
+    }
+
+    const entradas = crudo
+      .filter(h => esTipoComercial(String(h.tipo || '')))
+      .sort((a, b) => Number(a.id) - Number(b.id)) // el id es el orden real; fecha_hora mezcla zonas horarias
+      .map(h => {
+        const tipo = String(h.tipo || '');
+        const accion = String(h.accion || '');
+        return {
+          fecha: fechaHoraMx(h.fecha_hora, tipo, accion),
+          etapa: etapaDe(tipo),
+          categoria: categoriaDe(tipo, accion),
+          accion: texto(accion, 200),
+          ...leerDetalles(h.detalles),
+        };
+      });
+
+    const filtradas = entradas.filter(e => (!categoria || e.categoria === categoria) && (!etapa || e.etapa === etapa)).reverse();
+    const paginas = Math.max(1, Math.ceil(filtradas.length / HISTORIAL_POR_PAGINA));
+    const porCategoria: Record<string, number> = {};
+    for (const e of entradas) porCategoria[e.categoria] = (porCategoria[e.categoria] || 0) + 1;
+
+    return {
+      registro: { modulo: NOMBRE[modulo], id },
+      total_eventos: entradas.length,
+      por_categoria: porCategoria,
+      primer_evento: entradas[0]?.fecha,
+      ultimo_evento: entradas[entradas.length - 1]?.fecha,
+      filtros: { categoria, etapa },
+      coincidencias: filtradas.length,
+      pagina,
+      paginas,
+      eventos: filtradas.slice((pagina - 1) * HISTORIAL_POR_PAGINA, pagina * HISTORIAL_POR_PAGINA),
+      nota:
+        'Horas en tiempo del centro de México. ' +
+        (paginas > pagina ? `Hay más eventos: pide la página ${pagina + 1} o filtra por categoria.` : ''),
+    };
+  },
+};
+
 const miPerfil: HerramientaMcp = {
   name: 'mi_perfil',
   title: 'Mi perfil en QEB',
@@ -1122,7 +2012,9 @@ export const herramientas: HerramientaMcp[] = [
   detalleSolicitud,
   detallePropuesta,
   detalleCampana,
+  historial,
   artesCampana,
+  glosario,
   buscarInventario,
   resumenInventario,
   detalleInventario,
