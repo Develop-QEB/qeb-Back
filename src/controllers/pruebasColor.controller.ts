@@ -27,6 +27,18 @@ import {
 // Se acceden desde: propuestas (boton de accion), campañas (boton de accion)
 // y gestion de artes en detalle de campaña. Todos usan el mismo modal.
 
+// Distingue un error interno (Prisma, TypeError, etc.) de uno de validación o
+// de negocio (throw new Error('mensaje para el usuario')). El interno debe
+// salir como 500: si sale como 400, el front lo muestra como "revisa la
+// información" aunque los datos del usuario estén bien (stage 2026-12-03:
+// faltaba una migración en la BD y parecía un error de captura).
+function esErrorInterno(error: unknown): boolean {
+  if (!(error instanceof Error)) return true;
+  if (/^PrismaClient/.test(error.name) || /^PrismaClient/.test(error.constructor?.name || '')) return true;
+  return error instanceof TypeError || error instanceof ReferenceError
+    || error instanceof RangeError || error instanceof SyntaxError;
+}
+
 export async function crear(req: AuthRequest, res: Response): Promise<void> {
   try {
     const rol = req.user?.rol;
@@ -497,6 +509,13 @@ export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): P
     res.status(201).json({ success: true, data });
   } catch (error) {
     console.error('Error crear solicitud con carpetas:', error);
+    if (esErrorInterno(error)) {
+      res.status(500).json({
+        success: false,
+        error: 'Error interno al crear la solicitud. Inténtalo de nuevo; si persiste, repórtalo a sistemas.',
+      });
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Error al crear solicitud';
     res.status(400).json({ success: false, error: message });
   }

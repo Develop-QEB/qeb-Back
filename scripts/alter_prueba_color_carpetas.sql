@@ -6,7 +6,12 @@
 -- codigo las trata con el flujo viejo. Las nuevas pruebas vienen con
 -- carpeta_id poblado. NO se migran pruebas viejas (acuerdo con Akary).
 --
--- Aplicar en: stage (hecho por Akary), dev, release, main (Mario).
+-- Aplicar en CADA base por separado. OJO: el .env local y los scripts de este
+-- folder apuntan a la BD de pruebas, que NO es la que usa el servidor de stage.
+--   * BD de pruebas (.env local / dev): aplicado 2026-12-01 (Akary)
+--   * BD de stage (api-stage):          aplicado 2026-12-03 (Akary). Hasta ese
+--     día stage fallaba al listar (500) y al crear solicitudes (400).
+--   * release y main:                   pendiente (Mario)
 
 -- 1) Tabla principal: la "carpeta" (clasificacion) por articulo unico.
 CREATE TABLE IF NOT EXISTS `prueba_color_carpeta` (
