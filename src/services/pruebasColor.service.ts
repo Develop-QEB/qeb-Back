@@ -1599,17 +1599,19 @@ export async function resolverTareaAsociada(input: {
 
   // ID específico sobre el cual se actúa:
   //   - Batch: pruebaIdObjetivo (si viene) o input.pruebaId
-  //   - Individual: contenido.pruebaColorId
+  //   - Individual: contenido.pruebaColorId o, si no viene, el único id de
+  //     contenido.pruebaColorIds (ver pruebaIdIndividualDeTarea)
+  const pruebaIdIndividual = pruebaIdIndividualDeTarea(contenido.pruebaColorId, pruebaIdsBatch);
   const pruebaIdAccion = esBatch
     ? (pruebaIdObjetivo || pruebaId)
-    : Number(contenido.pruebaColorId);
+    : pruebaIdIndividual;
 
   if (esBatch) {
     if (!pruebaIdsBatch!.includes(pruebaIdAccion)) {
       throw new Error('La prueba indicada no pertenece a esta tarea agrupada');
     }
   } else {
-    if (Number(contenido.pruebaColorId) !== pruebaId) {
+    if (pruebaIdIndividual !== pruebaId) {
       throw new Error('La tarea no pertenece a esta prueba de color');
     }
   }
@@ -1865,6 +1867,18 @@ export async function resolverTareaAsociada(input: {
   }
 
   throw new Error(`Acción '${accion}' inválida para tarea tipo '${tarea.tipo}'`);
+}
+
+// Akary 2026-12-03: id de la prueba a la que pertenece una tarea NO agrupada.
+// Normalmente viene en contenido.pruebaColorId. Las tareas por carpeta con un
+// solo arte (crearTareaSeguimientoAgrupada / crearTareaRechazoAgrupada)
+// conservan el formato agrupado: pruebaColorIds: [id], sin pruebaColorId. Antes
+// solo se leía pruebaColorId y "Finalizar" esas tareas fallaba con "La tarea no
+// pertenece a esta prueba de color". Devuelve NaN si no se puede determinar.
+function pruebaIdIndividualDeTarea(pruebaColorId: unknown, pruebaColorIds: number[] | null): number {
+  const raiz = Number(pruebaColorId);
+  if (Number.isFinite(raiz) && raiz > 0) return raiz;
+  return pruebaColorIds && pruebaColorIds.length === 1 ? pruebaColorIds[0] : NaN;
 }
 
 /**
