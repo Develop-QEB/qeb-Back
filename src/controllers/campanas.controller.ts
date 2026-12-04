@@ -7422,6 +7422,84 @@ export class CampanasController {
         }
       }
 
+      // Jos 2026-12-01 (Asana #1219988146956092): Cliente Imprime brinca la
+      // Revisión de artes — el cliente ya aprobó el arte implícitamente al
+      // mandarlo a imprimir por su cuenta. Para que esas reservas NO sigan
+      // apareciendo en el tab "Sin revisar" del Gestor de Artes, el back
+      // marca arte_aprobado='Aprobado' transaccionalmente con la creación
+      // de la tarea de Recepción. El flag llega en evidencia.origen porque
+      // es el único canal que sobrevive al refactor del payload.
+      // Antes se intentaba desde el front post-mutation (frágil: fallos de
+      // red o cierres de pestaña dejaban reservas huérfanas en Pendiente).
+      try {
+        let esClienteImprime = false;
+        if (tipo === 'Recepción' && evidenciaData) {
+          try {
+            const evObj = JSON.parse(evidenciaData);
+            if (evObj?.origen === 'cliente_imprime') esClienteImprime = true;
+          } catch {}
+        }
+
+        if (esClienteImprime && ids_reservas) {
+          const reservaIdArr = ids_reservas
+            .split(',')
+            .map((s: string) => parseInt(s.trim()))
+            .filter((n: number) => !isNaN(n));
+          if (reservaIdArr.length > 0) {
+            const placeholders = reservaIdArr.map(() => '?').join(',');
+
+            // 1) Marcar reservas directas en Pendiente/NULL como Aprobado.
+            await prisma.$executeRawUnsafe(
+              `UPDATE reservas
+               SET arte_aprobado = 'Aprobado'
+               WHERE id IN (${placeholders})
+                 AND (arte_aprobado IS NULL OR arte_aprobado = '' OR arte_aprobado = 'Pendiente')`,
+              ...reservaIdArr
+            );
+
+            // 2) Propagar al grupo_completo_id (mismo criterio que updateArteStatus).
+            const grupos = await prisma.$queryRawUnsafe<{ grupo_completo_id: number }[]>(
+              `SELECT DISTINCT grupo_completo_id
+               FROM reservas
+               WHERE id IN (${placeholders}) AND grupo_completo_id IS NOT NULL`,
+              ...reservaIdArr
+            );
+            const grupoIds = grupos.map(g => g.grupo_completo_id);
+            if (grupoIds.length > 0) {
+              const grupoPlaceholders = grupoIds.map(() => '?').join(',');
+              await prisma.$executeRawUnsafe(
+                `UPDATE reservas
+                 SET arte_aprobado = 'Aprobado'
+                 WHERE grupo_completo_id IN (${grupoPlaceholders})
+                   AND (arte_aprobado IS NULL OR arte_aprobado = '' OR arte_aprobado = 'Pendiente')`,
+                ...grupoIds
+              );
+            }
+
+            // 3) Historial de la aprobación automática.
+            if (propuestaId) {
+              try {
+                await prisma.historial.create({
+                  data: {
+                    tipo: 'Arte',
+                    ref_id: parseInt(propuestaId),
+                    accion: 'Aprobación',
+                    fecha_hora: new Date(),
+                    detalles: `Aprobación automática (origen Cliente Imprime) desde tarea #${tarea.id} para ${reservaIdArr.length} reserva(s)`,
+                  },
+                });
+              } catch (histErr) {
+                console.warn('createTarea[Cliente Imprime]: no se pudo registrar historial:', histErr);
+              }
+            }
+
+            console.log(`createTarea[Cliente Imprime]: arte_aprobado='Aprobado' marcado para ${reservaIdArr.length} reserva(s) + ${grupoIds.length} grupo(s) de tarea #${tarea.id}`);
+          }
+        }
+      } catch (ciErr) {
+        console.error('createTarea[Cliente Imprime]: error en side-effect de aprobación automática:', ciErr);
+      }
+
       // Enviar respuesta inmediatamente
       res.status(201).json({
         success: true,
