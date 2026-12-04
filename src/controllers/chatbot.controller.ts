@@ -3,7 +3,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { AuthRequest } from '../types';
 import prisma from '../utils/prisma';
 import { emitToChatbotAdmin, getIO, SOCKET_EVENTS } from '../config/socket';
-import { chatbotToolsHabilitado, chatbotToolsModelo, corregirPromesaDeBoton, ejecutarHerramienta, nuevoContexto, toolsParaClaude, SECCION_CONSULTAS, MARCA_FORMULARIO, type AccionChat } from '../mcp/chat';
+import { chatbotToolsHabilitado, chatbotToolsModelo, corregirPromesaDeBoton, limpiarFormato, ejecutarHerramienta, nuevoContexto, toolsParaClaude, SECCION_CONSULTAS, MARCA_FORMULARIO, type AccionChat } from '../mcp/chat';
 
 const BASE_SYSTEM_PROMPT = `Eres QEBooh, el asistente virtual de QEB (Quality Equipment Billboard), una plataforma de gestion de publicidad exterior (OOH - Out of Home).
 
@@ -1459,7 +1459,8 @@ export class ChatbotController {
     permisos: string | null,
     contextoFormulario: string | null = null,
   ): Promise<{ reply: string; acciones: AccionChat[] }> {
-    const MAX_VUELTAS = 8;
+    // Planear una campaña encadena ventas, calendario, reglas, inventario y cálculo: 8 no alcanzaba.
+    const MAX_VUELTAS = 12;
     const ctx = nuevoContexto(usuario, contextoFormulario);
     const client = this.getClient();
     // Lo capturado en el formulario abierto (campo aparte que manda el chat del front).
@@ -1484,7 +1485,8 @@ export class ChatbotController {
     for (let vuelta = 1; vuelta <= MAX_VUELTAS; vuelta++) {
       const response = await client.messages.create({
         model: chatbotToolsModelo('claude-haiku-4-5-20251001'),
-        max_tokens: 2000,
+        // 2000 cortaba a media frase los análisis y planes largos.
+        max_tokens: 4000,
         system,
         tools,
         // En la última vuelta se le impide pedir más herramientas: debe responder.
@@ -1499,7 +1501,11 @@ export class ChatbotController {
           .map(b => b.text)
           .join('\n')
           .trim();
-        return { reply: corregirPromesaDeBoton(reply, ctx.acciones), acciones: ctx.acciones };
+        // Si aun así se topó con el límite, se avisa en vez de dejar la respuesta trunca sin explicación.
+        const cortada = response.stop_reason === 'max_tokens'
+          ? '\n\n(La respuesta se cortó por su longitud. Escribe "continúa" para ver el resto.)'
+          : '';
+        return { reply: corregirPromesaDeBoton(limpiarFormato(reply), ctx.acciones) + cortada, acciones: ctx.acciones };
       }
 
       convo.push({ role: 'assistant', content: response.content });

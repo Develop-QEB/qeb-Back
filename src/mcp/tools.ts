@@ -189,6 +189,25 @@ function clienteDe(dir: DirectorioClientes, f: Fila): Fila | undefined {
   return undefined;
 }
 
+/**
+ * Texto de búsqueda que trae todo lo de un cliente. Los listados buscan por LIKE y un
+ * término numérico lo toman como ID del registro, así que no se puede buscar por CUIC:
+ * se buscan su nombre de anunciante y sus razones sociales ("|" = cualquiera de ellos) y
+ * el llamador filtra después por CUIC exacto.
+ */
+function terminosDeCliente(filas: Fila[], modulo: Modulo): string | undefined {
+  const t = new Set<string>();
+  for (const c of filas) {
+    // Campañas y propuestas buscan por nombre de anunciante; solicitudes solo por razón social.
+    // No se mandan ambos: la razón social de una agencia coincide con cientos de registros ajenos.
+    for (const v of modulo === 'solicitudes' ? [c.T0_U_RazonSocial] : [c.T0_U_Cliente]) {
+      const s = String(v ?? '').replace(/\|/g, ' ').trim();
+      if (s.length >= 3 && isNaN(Number(s))) t.add(s);
+    }
+  }
+  return t.size ? [...t].slice(0, 8).join('|') : undefined;
+}
+
 /** Campos que se devuelven al chat por módulo (la API trae muchos más, pensados para la pantalla). */
 /**
  * La propuesta y la campaña se crean junto con la solicitud y quedan "en reposo" hasta que
@@ -377,7 +396,8 @@ function crearBusqueda(modulo: Modulo, name: string, title: string, description:
       type: 'object',
       properties: {
         estatus: { type: 'array', items: { type: 'string' }, description: 'Uno o varios estatus. Si se omite, no filtra por estatus.' },
-        busqueda: { type: 'string', description: 'Texto a buscar: cliente, marca, nombre de campaña, asesor, o un ID numérico.' },
+        busqueda: { type: 'string', description: 'Texto a buscar: cliente, marca, nombre de campaña, asesor, o un ID numérico. Ojo: es búsqueda por texto y trae también registros de OTROS clientes que mencionen la palabra (p. ej. una marca licenciada); para todo lo de un cliente usa cuic.' },
+        cuic: { type: 'integer', minimum: 1, description: 'CUIC del cliente: devuelve solo los registros de ese cliente exacto (el CUIC viene en cada resultado de búsqueda).' },
         ...PROPS_PERIODO,
         pagina: { type: 'integer', minimum: 1, description: 'Página de resultados (1 por defecto).' },
       },
@@ -388,17 +408,46 @@ function crearBusqueda(modulo: Modulo, name: string, title: string, description:
       const estatus = await resolverEstatus(usuario, modulo, args.estatus);
       const per = filtroPeriodo(args);
       const busqueda = texto(args.busqueda, 100);
-      const r = await apiGet<{ data: Fila[]; pagination?: { total: number; totalPages: number } }>(usuario, `/${modulo}`, {
-        page: pagina,
-        limit: POR_PAGINA,
-        status: estatus.length ? estatus.join(',') : undefined,
-        search: busqueda,
-        ...per.params,
-        ...FILTRO_LISTADO[modulo],
-      });
-      const filas = (r.data || []).slice(0, POR_PAGINA);
-      const paginas = r.pagination?.totalPages ?? 1;
+      const cuic = entero(args.cuic, 'cuic', 1, 2_000_000_000);
       const dir = await directorioClientes(usuario);
+      let filas: Fila[];
+      let total: number;
+      let paginas: number;
+      if (cuic !== undefined) {
+        // La API solo busca por texto (LIKE) y no por CUIC: se trae lo que coincide con el
+        // nombre del cliente y aquí se deja solo el cliente exacto; la paginación se hace
+        // sobre ese resultado ya filtrado.
+        const terminos = terminosDeCliente(dir.porCuic.get(cuic) || [], modulo);
+        if (!terminos) throw new ErrorDeUso(`No hay ningún cliente con CUIC ${cuic} en el catálogo.`);
+        const r = await apiGet<{ data: Fila[] }>(usuario, `/${modulo}`, {
+          page: 1,
+          limit: 2000,
+          status: estatus.length ? estatus.join(',') : undefined,
+          search: terminos,
+          ...per.params,
+          ...FILTRO_LISTADO[modulo],
+        });
+        const n = busqueda ? normalizar(busqueda) : '';
+        const delCliente = (r.data || []).filter(f => {
+          if (Number(f.cuic ?? clienteDe(dir, f)?.CUIC) !== cuic) return false;
+          return !n || normalizar(JSON.stringify(RECORTE[modulo](f, clienteDe(dir, f)))).includes(n);
+        });
+        total = delCliente.length;
+        paginas = Math.max(1, Math.ceil(total / POR_PAGINA));
+        filas = delCliente.slice((pagina - 1) * POR_PAGINA, pagina * POR_PAGINA);
+      } else {
+        const r = await apiGet<{ data: Fila[]; pagination?: { total: number; totalPages: number } }>(usuario, `/${modulo}`, {
+          page: pagina,
+          limit: POR_PAGINA,
+          status: estatus.length ? estatus.join(',') : undefined,
+          search: busqueda,
+          ...per.params,
+          ...FILTRO_LISTADO[modulo],
+        });
+        filas = (r.data || []).slice(0, POR_PAGINA);
+        paginas = r.pagination?.totalPages ?? 1;
+        total = r.pagination?.total ?? filas.length;
+      }
       // Con filtro de periodo, la API suma solo los circuitos que caen en ese periodo
       // (en los tres módulos); sin el aviso, la cifra se confunde con el total.
       const CIFRA: Record<Modulo, [string, string, string]> = {
@@ -407,10 +456,10 @@ function crearBusqueda(modulo: Modulo, name: string, title: string, description:
         campanas: ['La "inversion" de cada campaña', 'de la campaña', 'detalle_campana'],
       };
       return {
-        total: r.pagination?.total ?? filas.length,
+        total,
         pagina,
         paginas,
-        filtros: { estatus: estatus.length ? estatus : 'todos', periodo: per.descripcion || 'todos', busqueda },
+        filtros: { estatus: estatus.length ? estatus : 'todos', periodo: per.descripcion || 'todos', busqueda, cuic },
         aviso: per.descripcion
           ? `${CIFRA[modulo][0]} corresponde solo a ${per.descripcion}, no al total ${CIFRA[modulo][1]} (para el total usa ${CIFRA[modulo][2]}).`
           : undefined,
@@ -1980,6 +2029,422 @@ const historial: HerramientaMcp = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// Planeación: ventas de un cliente, calendario de catorcenas y cálculo de un plan
+// ---------------------------------------------------------------------------
+//
+// Nacen de comparar dos planes hechos con las mismas herramientas (2026-12-04). Lo que
+// falló cuando el modelo trabajó "a mano":
+//  - buscó al cliente por texto y mezcló campañas de otros anunciantes;
+//  - sumó decenas de campañas de cabeza y el total no cuadró;
+//  - supuso a qué meses corresponden las catorcenas;
+//  - multiplicó mal caras x tarifa x catorcenas y cobró las bonificadas.
+// Aquí esas cuatro cosas las hace el código: el modelo interpreta, no calcula.
+
+const MAX_CAMPANAS_CLIENTE = 80;
+
+/** Plaza de un circuito para agrupar: CDMX se captura sola, con Estado de México o como "/ AM". */
+function plazaDeCircuito(estados: unknown): string {
+  const p = lugar(estados);
+  if (!p) return 'SIN PLAZA';
+  return /CIUDAD DE M[EÉ]XICO/.test(p) ? 'CIUDAD DE MÉXICO (incluye área metropolitana)' : p;
+}
+const redondear = (n: number) => Math.round(n * 100) / 100;
+
+async function enLotes<A, B>(items: A[], n: number, fn: (x: A) => Promise<B>): Promise<B[]> {
+  const out: B[] = [];
+  for (let i = 0; i < items.length; i += n) out.push(...(await Promise.all(items.slice(i, i + n).map(fn))));
+  return out;
+}
+
+/** Anunciante del catálogo por CUIC o por nombre. Con varios posibles no elige: los lista. */
+async function resolverAnunciante(usuario: UsuarioMcp, args: Record<string, unknown>) {
+  const dir = await directorioClientes(usuario);
+  const filas = [...dir.porId.values()];
+  const cuic = entero(args.cuic, 'cuic', 1, 2_000_000_000);
+  let elegidas: Fila[];
+  if (cuic !== undefined) {
+    elegidas = dir.porCuic.get(cuic) || [];
+    if (elegidas.length === 0) throw new ErrorDeUso(`No hay ningún cliente con CUIC ${cuic}.`);
+  } else {
+    const pedido = texto(args.cliente, 80);
+    if (!pedido || normalizar(pedido).length < 3) throw new ErrorDeUso('Indica el cliente (nombre del anunciante o razón social, mínimo 3 letras) o su cuic.');
+    const n = normalizar(pedido);
+    const nombre = (c: Fila) => normalizar(String(c.T0_U_Cliente || ''));
+    const exactas = filas.filter(c => nombre(c) === n);
+    const parciales = exactas.length ? exactas : filas.filter(c => nombre(c).includes(n) || normalizar(String(c.T0_U_RazonSocial || '')).includes(n));
+    const nombres = [...new Set(parciales.map(c => String(c.T0_U_Cliente || '').trim()).filter(Boolean))];
+    if (nombres.length === 0) throw new ErrorDeUso(`No encontré un cliente que se llame "${pedido}" en el catálogo. Prueba con otro nombre o con su CUIC.`);
+    if (nombres.length > 1) {
+      const opciones = nombres.slice(0, 15).map(x => {
+        const cs = [...new Set(parciales.filter(c => String(c.T0_U_Cliente || '').trim() === x).map(c => c.CUIC).filter(Boolean))];
+        return `${x} (CUIC ${cs.join(', ') || 's/d'})`;
+      });
+      throw new ErrorDeUso(`"${pedido}" coincide con varios clientes: ${opciones.join('; ')}. Vuelve a llamar con el cuic del que corresponde (pregunta al usuario si no es evidente).`);
+    }
+    elegidas = parciales.filter(c => String(c.T0_U_Cliente || '').trim() === nombres[0]);
+  }
+  const cuics = [...new Set(elegidas.map(c => Number(c.CUIC)).filter(x => Number.isFinite(x) && x > 0))];
+  return {
+    dir,
+    nombre: texto(elegidas[0].T0_U_Cliente) || texto(elegidas[0].T0_U_RazonSocial) || 'cliente',
+    razones_sociales: [...new Set(elegidas.map(c => texto(c.T0_U_RazonSocial)).filter(Boolean))].slice(0, 6),
+    agencias: [...new Set(elegidas.map(c => texto(c.T0_U_Agencia)).filter(Boolean))].slice(0, 4),
+    cuics,
+    terminos: terminosDeCliente(elegidas, 'campanas'),
+    esDelCliente: (f: Fila) => cuics.includes(Number(f.cuic ?? clienteDe(dir, f)?.CUIC)),
+  };
+}
+
+interface Acumulado { caras: number; bonificadas: number; importe: number }
+const acumular = (m: Record<string, Acumulado>, k: string, caras: number, bonif: number, importe: number) => {
+  const a = (m[k] ||= { caras: 0, bonificadas: 0, importe: 0 });
+  a.caras += caras;
+  a.bonificadas += bonif;
+  a.importe += importe;
+};
+const cerrar = (m: Record<string, Acumulado>, total: number, max = 20) =>
+  Object.entries(m)
+    .sort((a, b) => b[1].importe - a[1].importe)
+    .slice(0, max)
+    .map(([k, v]) => ({
+      valor: k,
+      caras: v.caras,
+      caras_bonificadas: v.bonificadas || undefined,
+      importe: redondear(v.importe),
+      porcentaje: total > 0 ? Math.round((v.importe / total) * 1000) / 10 : undefined,
+    }));
+
+const ventasCliente: HerramientaMcp = {
+  name: 'ventas_cliente',
+  title: 'Ventas de un cliente',
+  description:
+    'Lo que un cliente compró en un año, YA SUMADO por el sistema: total de campañas, caras e inversión, y el desglose por catorcena (con ' +
+    'sus fechas reales), por plaza, por formato y tipo, por marca y por artículo (con las tarifas públicas que pagó), más la lista de ' +
+    'campañas y la demanda que no se cerró (propuestas liberadas, rechazadas o aún abiertas). Filtra por el cliente exacto del catálogo ' +
+    '(no por texto), así que no mezcla campañas de otros anunciantes; deja fuera las campañas rechazadas y canceladas. ' +
+    'ÚSALA SIEMPRE para analizar las ventas de un cliente o como base de un plan: no sumes campañas una por una. ' +
+    'Si el nombre coincide con varios clientes, responde con la lista para que elijas por cuic.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      cliente: { type: 'string', description: 'Nombre del anunciante o razón social, p. ej. "Walmart". Se ignora si das cuic.' },
+      cuic: { type: 'integer', minimum: 1, description: 'CUIC del cliente (más preciso que el nombre).' },
+      anio: { type: 'integer', description: 'Año a analizar. Si se omite, el año en curso.' },
+    },
+    additionalProperties: false,
+  },
+  async ejecutar(args, usuario) {
+    const anio = entero(args.anio, 'anio', 2015, 2100) ?? Number(hoyCdmx().slice(0, 4));
+    const cli = await resolverAnunciante(usuario, args);
+    if (cli.cuics.length === 0) throw new ErrorDeUso(`${cli.nombre} no tiene CUIC en el catálogo; no se pueden ubicar sus campañas.`);
+
+    const traer = async (modulo: Modulo) => {
+      const r = await apiGet<{ data: Fila[] }>(usuario, `/${modulo}`, { search: cli.terminos, limit: 3000, page: 1, ...FILTRO_LISTADO[modulo] });
+      const porId = new Map<number, Fila>();
+      for (const f of r.data || []) if (cli.esDelCliente(f)) porId.set(Number(f.id), f);
+      return [...porId.values()];
+    };
+    const [campanas, propuestas, cats] = await Promise.all([traer('campanas'), traer('propuestas'), tablaCatorcenas(usuario)]);
+
+    const vigentes = campanas.filter(f => !sinEfecto(f.status));
+    const sinEfectoN = campanas.length - vigentes.length;
+    if (vigentes.length > MAX_CAMPANAS_CLIENTE * 3) {
+      throw new ErrorDeUso(`${cli.nombre} tiene ${vigentes.length} campañas: demasiadas para sumarlas aquí. Acota por CUIC.`);
+    }
+
+    // Catorcena de una fecha según la tabla (las fechas guardadas usan el mismo calendario de la tabla).
+    const catDeFecha = (f: string) => cats.find(x => dia(x.fecha_inicio) <= f && dia(x.fecha_fin) >= f);
+    const clave = (c: FilaCatorcena) => Number(c.a_o) * 100 + Number(c.numero_catorcena);
+
+    const circuitos = await enLotes(vigentes, 6, f =>
+      apiGet<{ data: Fila[] }>(usuario, `/campanas/${f.id}/caras`).then(r => ({ f, caras: r.data || [] })).catch(() => ({ f, caras: [] as Fila[] })),
+    );
+
+    const porCat: Record<string, Acumulado> = {};
+    const porPlaza: Record<string, Acumulado> = {};
+    const porFormato: Record<string, Acumulado> = {};
+    const porMarca: Record<string, Acumulado> = {};
+    const porArticulo: Record<string, Acumulado & { tarifas: Set<number>; formato?: string; plaza?: string }> = {};
+    const fueraDeCatorcena: Acumulado = { caras: 0, bonificadas: 0, importe: 0 };
+    const lineas: { campana: number; nombre: string; articulo: string; caras: number; importe: number; porCara: number; tipo: string }[] = [];
+    let total = 0;
+    let caras = 0;
+    let bonificadas = 0;
+    let impresion = 0;
+    const lista: Fila[] = [];
+
+    for (const { f, caras: cs } of circuitos) {
+      let impCamp = 0;
+      let carasCamp = 0;
+      const catsCamp = new Set<number>();
+      for (const c of cs) {
+        const ini = c.inicio_periodo ? dia(c.inicio_periodo) : '';
+        const fin = c.fin_periodo ? dia(c.fin_periodo) : ini;
+        if (!ini) continue;
+        const a = catDeFecha(ini);
+        const b = catDeFecha(fin) || a;
+        const anioCircuito = a ? Number(a.a_o) : Number(ini.slice(0, 4));
+        if (anioCircuito !== anio) continue;
+        const importe = Number(c.costo) || 0;
+        const esImpresion = String(c.articulo || '').trim().toUpperCase().startsWith('IM');
+        total += importe;
+        impCamp += importe;
+        if (esImpresion) { impresion += importe; continue; }
+        const renta = Number(c.caras) || 0;
+        const bonif = Number(c.bonificacion) || 0;
+        caras += renta;
+        bonificadas += bonif;
+        carasCamp += renta;
+        // Un circuito puede abarcar varias catorcenas: su importe se reparte parejo entre ellas.
+        const tramo = a && b ? cats.filter(x => clave(x) >= clave(a) && clave(x) <= clave(b)) : [];
+        if (tramo.length) {
+          for (const x of tramo) {
+            catsCamp.add(Number(x.numero_catorcena));
+            acumular(porCat, String(clave(x)), renta, bonif, importe / tramo.length);
+          }
+        } else {
+          fueraDeCatorcena.caras += renta;
+          fueraDeCatorcena.importe += importe;
+        }
+        const n = Math.max(1, tramo.length);
+        acumular(porPlaza, plazaDeCircuito(c.estados), renta, bonif, importe);
+        acumular(porFormato, `${texto(c.formato) || 'sin formato'} · ${c.tipo || 'sin tipo'}`, renta, bonif, importe);
+        acumular(porMarca, texto(f.T2_U_Marca) || 'sin marca', renta, bonif, importe);
+        const art = String(c.articulo || 'sin artículo');
+        const pa = (porArticulo[art] ||= { caras: 0, bonificadas: 0, importe: 0, tarifas: new Set<number>() });
+        pa.caras += renta; pa.bonificadas += bonif; pa.importe += importe;
+        pa.formato = texto(c.formato); pa.plaza = lugar(c.estados);
+        if (Number(c.tarifa_publica) > 0) pa.tarifas.add(Number(c.tarifa_publica));
+        if (renta > 0) lineas.push({ campana: Number(f.id), nombre: String(f.nombre || ''), articulo: art, caras: renta, importe, porCara: importe / renta / n, tipo: String(c.tipo || '') });
+      }
+      if (impCamp > 0 || carasCamp > 0) {
+        const ord = [...catsCamp].sort((x, y) => x - y);
+        lista.push({
+          id: f.id,
+          campana: texto(f.nombre),
+          marca: texto(f.T2_U_Marca),
+          estatus: f.status,
+          catorcenas: ord.length ? (ord.length > 6 ? `${ord[0]} a ${ord[ord.length - 1]}` : ord.join(', ')) : undefined,
+          caras: carasCamp,
+          importe: redondear(impCamp),
+        });
+      }
+    }
+
+    // Circuitos cuyo precio por cara y catorcena se sale de lo normal: suelen ser capturas
+    // de prueba o errores, y distorsionan cualquier promedio.
+    const ordenados = lineas.map(l => l.porCara).filter(x => x > 0).sort((x, y) => x - y);
+    const mediana = ordenados.length ? ordenados[Math.floor(ordenados.length / 2)] : 0;
+    const atipicos = mediana > 0
+      ? lineas.filter(l => l.porCara > mediana * 4).slice(0, 8).map(l => ({
+          campana_id: l.campana, campana: texto(l.nombre), articulo: l.articulo, caras: l.caras,
+          importe: redondear(l.importe), por_cara_y_catorcena: Math.round(l.porCara),
+        }))
+      : [];
+
+    const noCerradas = propuestas
+      .filter(p => String(p.status) !== 'Aprobada' && (!p.anio_inicio || Number(p.anio_inicio) === anio))
+      .slice(0, 15)
+      .map(p => ({
+        propuesta_id: p.id,
+        campana: texto(p.campana_nombre),
+        estatus: p.status,
+        periodo: periodo(p.tipo_periodo, cat(p.catorcena_inicio, p.anio_inicio), cat(p.catorcena_fin, p.anio_fin), p.fecha_inicio, p.fecha_fin),
+        caras_solicitadas: numero(p.caras_esperadas_total),
+        importe: numero(p.inversion),
+      }));
+
+    const catorcenasAnio = cats.filter(x => Number(x.a_o) === anio).sort((x, y) => clave(x) - clave(y));
+    return {
+      cliente: { nombre: cli.nombre, cuics: cli.cuics, razones_sociales: cli.razones_sociales, agencias: cli.agencias },
+      anio,
+      alcance: hasFullVisibility(usuario.rol) ? 'Todas las campañas del cliente.' : 'Solo las campañas del cliente que tu usuario puede ver en QEB.',
+      totales: {
+        campanas: lista.length,
+        caras_renta: caras,
+        caras_bonificadas: bonificadas,
+        importe_renta: redondear(total - impresion),
+        importe_impresion: redondear(impresion),
+        importe_total: redondear(total),
+        mediana_por_cara_y_catorcena: mediana ? Math.round(mediana) : undefined,
+      },
+      excluidas: sinEfectoN ? { campanas_rechazadas_o_canceladas: sinEfectoN } : undefined,
+      por_catorcena: catorcenasAnio.map(x => {
+        const v = porCat[String(clave(x))];
+        const d = describir(x);
+        return { catorcena: d.catorcena, inicia: d.inicia, termina: d.termina, caras: v?.caras || 0, importe: redondear(v?.importe || 0) };
+      }),
+      sin_catorcena: fueraDeCatorcena.importe ? { caras: fueraDeCatorcena.caras, importe: redondear(fueraDeCatorcena.importe) } : undefined,
+      por_plaza: cerrar(porPlaza, total - impresion),
+      por_formato_y_tipo: cerrar(porFormato, total - impresion),
+      por_marca: cerrar(porMarca, total - impresion),
+      por_articulo: Object.entries(porArticulo)
+        .sort((x, y) => y[1].importe - x[1].importe)
+        .slice(0, 25)
+        .map(([k, v]) => ({
+          articulo: k, formato: v.formato, plaza: v.plaza, caras: v.caras, caras_bonificadas: v.bonificadas || undefined,
+          importe: redondear(v.importe), tarifas_publicas: [...v.tarifas].sort((x, y) => x - y).slice(0, 6),
+        })),
+      campanas: lista.sort((x, y) => Number(y.importe) - Number(x.importe)).slice(0, MAX_CAMPANAS_CLIENTE),
+      demanda_no_cerrada: noCerradas.length ? noCerradas : undefined,
+      datos_atipicos: atipicos.length
+        ? { circuitos: atipicos, nota: 'Precio por cara muy por encima del resto: revisa si son capturas de prueba antes de usar promedios o el total.' }
+        : undefined,
+      nota:
+        'Importes como están capturados en los circuitos (lo vendido, no la tarifa de lista). "caras" suma las caras de cada circuito; un circuito de ' +
+        'varias catorcenas reparte su importe parejo entre ellas. Las bonificadas no se cobran. La suma de por_catorcena más sin_catorcena da importe_renta.',
+    };
+  },
+};
+
+const calendarioCatorcenas: HerramientaMcp = {
+  name: 'calendario_catorcenas',
+  title: 'Calendario de catorcenas',
+  description:
+    'Fechas reales (lunes a domingo) de las catorcenas de un año. Úsala SIEMPRE antes de hablar de meses, temporadas o fechas comerciales ' +
+    '(Hot Sale, Buen Fin, regreso a clases, Navidad): nunca supongas a qué mes corresponde una catorcena. La catorcena 1 empieza a inicios ' +
+    'de enero y la 26 termina a inicios de enero del año siguiente.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      anio: { type: 'integer', description: 'Año, p. ej. 2027.' },
+      catorcena: { type: 'integer', minimum: 1, maximum: 26, description: 'Opcional: desde esta catorcena.' },
+      catorcena_fin: { type: 'integer', minimum: 1, maximum: 26, description: 'Opcional: hasta esta catorcena.' },
+    },
+    required: ['anio'],
+    additionalProperties: false,
+  },
+  async ejecutar(args, usuario) {
+    const anio = entero(args.anio, 'anio', 2015, 2100);
+    if (anio === undefined) throw new ErrorDeUso('Indica el anio.');
+    const desde = entero(args.catorcena, 'catorcena', 1, 26) ?? 1;
+    const hasta = entero(args.catorcena_fin, 'catorcena_fin', 1, 26) ?? (args.catorcena ? desde : 26);
+    const cats = (await tablaCatorcenas(usuario))
+      .filter(c => Number(c.a_o) === anio && Number(c.numero_catorcena) >= desde && Number(c.numero_catorcena) <= hasta)
+      .sort((a, b) => Number(a.numero_catorcena) - Number(b.numero_catorcena));
+    if (cats.length === 0) throw new ErrorDeUso(`QEB no tiene registradas las catorcenas de ${anio} en ese rango.`);
+    return { anio, catorcenas: cats.map(describir) };
+  },
+};
+
+const calcularPlan: HerramientaMcp = {
+  name: 'calcular_plan',
+  title: 'Calcular un plan de circuitos',
+  description:
+    'Hace las cuentas de un plan o propuesta: por cada circuito calcula importe = caras de renta x tarifa x número de catorcenas (las ' +
+    'bonificadas NO se cobran), la tarifa efectiva, y el total general, por bloque y por catorcena; lo compara contra el presupuesto y ' +
+    'avisa qué circuitos podrían requerir autorización (número impar de caras, descuento, bonificación). ÚSALA SIEMPRE antes de presentar ' +
+    'importes de un plan: no multipliques ni sumes de cabeza. Si el total no da el presupuesto, ajusta las líneas y vuelve a llamarla; al ' +
+    'usuario preséntale solo la versión final.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      presupuesto: { type: 'number', description: 'Opcional: presupuesto objetivo para comparar.' },
+      circuitos: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 60,
+        items: {
+          type: 'object',
+          properties: {
+            bloque: { type: 'string', description: 'Etiqueta para agrupar (campaña o fase), p. ej. "Hot Sale".' },
+            articulo: { type: 'string', description: 'Artículo real de QEB, p. ej. RT-P1-COB-MX.' },
+            plaza: { type: 'string' },
+            tipo: { type: 'string', enum: ['Tradicional', 'Digital'] },
+            formato: { type: 'string', description: 'PARABUS, COLUMNA, KIOSCO…' },
+            caras: { type: 'integer', minimum: 1, description: 'Caras de renta por catorcena.' },
+            bonificadas: { type: 'integer', minimum: 0, description: 'Caras bonificadas por catorcena (no se cobran).' },
+            tarifa: { type: 'number', minimum: 0, description: 'Tarifa por cara por catorcena.' },
+            descuento_pct: { type: 'number', minimum: 0, maximum: 100, description: 'Opcional: descuento en % sobre la tarifa.' },
+            catorcenas: { type: 'array', items: { type: 'integer', minimum: 1, maximum: 26 }, minItems: 1, description: 'Catorcenas en que corre, p. ej. [8, 9].' },
+          },
+          required: ['caras', 'tarifa', 'catorcenas'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['circuitos'],
+    additionalProperties: false,
+  },
+  async ejecutar(args) {
+    const entrada = Array.isArray(args.circuitos) ? (args.circuitos as Fila[]) : [];
+    if (entrada.length === 0) throw new ErrorDeUso('Faltan los circuitos.');
+    if (entrada.length > 60) throw new ErrorDeUso('Máximo 60 circuitos por cálculo.');
+    const porBloque: Record<string, { caras_periodo: number; importe: number }> = {};
+    const porCat: Record<number, { caras: number; bonificadas: number; importe: number }> = {};
+    let total = 0;
+    let carasPeriodo = 0;
+    let bonifPeriodo = 0;
+    const lineas = entrada.map((c, i) => {
+      const caras = entero(c.caras, `circuitos[${i}].caras`, 1, 100000);
+      const tarifa = Number(c.tarifa);
+      const cats = [...new Set((Array.isArray(c.catorcenas) ? c.catorcenas : []).map(Number).filter(x => Number.isInteger(x) && x >= 1 && x <= 26))].sort((a, b) => a - b);
+      if (caras === undefined || !Number.isFinite(tarifa) || tarifa < 0 || cats.length === 0) {
+        throw new ErrorDeUso(`El circuito ${i + 1} necesita caras, tarifa y al menos una catorcena válida (1 a 26).`);
+      }
+      const bonif = entero(c.bonificadas, `circuitos[${i}].bonificadas`, 0, 100000) ?? 0;
+      const desc = Math.min(100, Math.max(0, Number(c.descuento_pct) || 0));
+      const tarifaNeta = tarifa * (1 - desc / 100);
+      const importe = redondear(caras * tarifaNeta * cats.length);
+      const efectiva = redondear(importe / ((caras + bonif) * cats.length));
+      const esDigital = String(c.tipo || '') === 'Digital';
+      const esKiosco = /kiosco/i.test(String(c.formato || ''));
+      const avisos: string[] = [];
+      if ((caras + bonif) % 2 !== 0 && !esDigital && !esKiosco) avisos.push('Número impar de caras (renta + bonificadas): va a autorización DCM.');
+      if (desc > 0) avisos.push(`Descuento de ${desc}%: baja la tarifa efectiva y puede mandar el circuito a autorización DG o DCM.`);
+      if (bonif > 0) avisos.push('Con bonificadas la tarifa efectiva baja: puede caer en autorización según la tabla de criterios.');
+      total += importe;
+      carasPeriodo += caras * cats.length;
+      bonifPeriodo += bonif * cats.length;
+      const b = texto(c.bloque, 60) || 'sin bloque';
+      (porBloque[b] ||= { caras_periodo: 0, importe: 0 }).caras_periodo += caras * cats.length;
+      porBloque[b].importe += importe;
+      for (const k of cats) {
+        const p = (porCat[k] ||= { caras: 0, bonificadas: 0, importe: 0 });
+        p.caras += caras; p.bonificadas += bonif; p.importe += caras * tarifaNeta;
+      }
+      return {
+        n: i + 1,
+        bloque: b === 'sin bloque' ? undefined : b,
+        articulo: texto(c.articulo, 40),
+        plaza: texto(c.plaza, 60),
+        catorcenas: cats,
+        caras,
+        bonificadas: bonif || undefined,
+        tarifa: redondear(tarifa),
+        descuento_pct: desc || undefined,
+        operacion: `${caras} x ${redondear(tarifaNeta)} x ${cats.length}`,
+        importe,
+        tarifa_efectiva: efectiva,
+        avisos: avisos.length ? avisos : undefined,
+      };
+    });
+    total = redondear(total);
+    const presupuesto = Number(args.presupuesto);
+    const conPresupuesto = Number.isFinite(presupuesto) && presupuesto > 0;
+    return {
+      circuitos: lineas,
+      por_bloque: Object.entries(porBloque).map(([k, v]) => ({ bloque: k, caras_periodo: v.caras_periodo, importe: redondear(v.importe) })),
+      por_catorcena: Object.entries(porCat)
+        .sort((a, b) => Number(a[0]) - Number(b[0]))
+        .map(([k, v]) => ({ catorcena: Number(k), caras: v.caras, bonificadas: v.bonificadas || undefined, importe: redondear(v.importe) })),
+      total: { circuitos: lineas.length, caras_periodo: carasPeriodo, bonificadas_periodo: bonifPeriodo || undefined, importe: total },
+      presupuesto: conPresupuesto
+        ? {
+            objetivo: redondear(presupuesto),
+            diferencia: redondear(total - presupuesto),
+            estado: Math.abs(total - presupuesto) <= presupuesto * 0.005 ? 'cuadra' : total > presupuesto ? 'se pasa del presupuesto' : 'queda por debajo del presupuesto',
+          }
+        : undefined,
+      con_avisos: lineas.filter(l => l.avisos).length || undefined,
+      nota:
+        'caras_periodo = caras x catorcenas. El importe es la suma exacta de los circuitos. Los avisos de autorización son orientativos: ' +
+        'los rangos reales dependen del formato, tipo y plaza (glosario, tema autorizaciones).',
+    };
+  },
+};
+
 const miPerfil: HerramientaMcp = {
   name: 'mi_perfil',
   title: 'Mi perfil en QEB',
@@ -2015,6 +2480,9 @@ export const herramientas: HerramientaMcp[] = [
   historial,
   artesCampana,
   glosario,
+  ventasCliente,
+  calendarioCatorcenas,
+  calcularPlan,
   buscarInventario,
   resumenInventario,
   detalleInventario,

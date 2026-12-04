@@ -32,7 +32,10 @@ const INSTRUCCIONES =
   'En inventario cada registro es una cara, no un mueble; el estatus es administrativo y la ocupación por catorcena sale de disponibilidad_inventario. ' +
   'Para el significado de los campos de inventario usa glosario (tema inventario). ' +
   'Las "caras" de una propuesta o campaña son las solicitadas en sus circuitos, no las reservadas (detalle_propuesta trae ambas). ' +
-  'Los registros Rechazada o Cancelada (sin_efecto) no son venta: no sumes su inversión. Para DG y DCM usa glosario (tema autorizaciones). Responde en español.';
+  'Los registros Rechazada o Cancelada (sin_efecto) no son venta: no sumes su inversión. Para DG y DCM usa glosario (tema autorizaciones). ' +
+  'Para analizar lo que compró un cliente usa ventas_cliente (ya suma por catorcena, plaza, formato y marca, filtrando por el cliente exacto): ' +
+  'la búsqueda por texto mezcla clientes; para listar registros de un cliente usa el filtro cuic. Antes de hablar de meses o temporadas ' +
+  'convierte las catorcenas con calendario_catorcenas, y haz las cuentas de cualquier plan con calcular_plan en vez de calcular de cabeza. Responde en español.';
 
 // ---------- límite de peticiones por token ----------
 

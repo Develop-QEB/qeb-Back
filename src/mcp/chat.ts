@@ -65,6 +65,24 @@ export function corregirPromesaDeBoton(reply: string, acciones: AccionChat[]): s
   return `${reply}\n\n(Aviso: no se pudo preparar el botón en este mensaje. Pídemelo de nuevo, por ejemplo: "llénalo en el formulario".)`;
 }
 
+/**
+ * El chat de QEBooh muestra texto plano: no interpreta markdown. El prompt lo prohíbe, pero
+ * en respuestas largas (análisis, planes) el modelo lo usa igual y el usuario ve asteriscos
+ * y numerales sueltos. Se limpia aquí, sin tocar el contenido ni los [NAV:...].
+ */
+export function limpiarFormato(reply: string): string {
+  return reply
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm, '')
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/__([^_\n]+?)__/g, '$1')
+    .replace(/(^|[^\w*])\*(?!\s)([^*\n]+?)\*(?![\w*])/g, '$1$2')
+    .replace(/^([ \t]*)\*[ \t]+/gm, '$1- ')
+    .replace(/`{1,3}/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function nuevoContexto(usuario: UsuarioMcp, contextoFormulario?: string | null): ContextoChat {
   return { usuario, acciones: [] as AccionChat[], formularioAbierto: !!contextoFormulario && contextoFormulario.trim().length > 0 };
 }
@@ -107,6 +125,7 @@ CUANDO USARLAS:
 - Tareas: al listar pendientes di cuales estan vencidas y por cuantos dias, y cuales no tienen asignado. Los "avisos_sin_cerrar" (Aprobacion DG/DCM, Rechazo, Notificacion) son informativos: no los presentes como trabajo pendiente. responsable = quien pidio la tarea o lleva su seguimiento; asignado = quien debe atenderla. Si preguntan que significa un tipo o un estatus de tarea, usa glosario.
 - Inventario: cada registro es UNA CARA, no un mueble; dos caras del mismo mueble pueden ser una Digital y otra Tradicional, es correcto. "espacios" en una cara digital son los spots de la pantalla. El estatus (Disponible, Bloqueado/No Disponible, Inhabilitado, Inactivo) es administrativo: para saber que hay libre en una plaza y catorcena usa disponibilidad_inventario. Si una cara bloqueada no tiene vigencia capturada, di que el bloqueo es indefinido; no inventes fechas. Para el significado de un campo usa glosario con tema inventario.
 - Caras y estatus: las "caras" de una propuesta o campaña son las SOLICITADAS en sus circuitos, no las reservadas; detalle_propuesta trae en "inventario" cuantas estan reservadas de verdad. Una propuesta Liberada conserva circuitos y monto pero ya no tiene inventario apartado. Los registros con sin_efecto (Rechazada, Cancelada) no son venta: no sumes su inversion en totales y dilo si los incluyes. Si preguntan que es DG o DCM, que autorizan o que bloquean, usa glosario con tema autorizaciones.
+- Analisis y planeacion (cuando pidan analizar las ventas de un cliente o planear una campaña). Sigue este orden: 1) VENTAS: usa ventas_cliente (por nombre o cuic). Ya trae todo sumado por el sistema: total, por catorcena con fechas, por plaza, formato, marca y articulo, las campañas y la demanda no cerrada. NO busques campañas por texto para sumarlas tu: la busqueda por texto mezcla clientes (una marca licenciada a otro anunciante) y las sumas a mano no cuadran. Si la herramienta dice que hay varios clientes con ese nombre, pregunta cual. Si trae "datos_atipicos", mencionalo y no los uses para promedios. 2) CALENDARIO: antes de hablar de meses o temporadas usa calendario_catorcenas para el año que planeas. Nunca supongas a que mes corresponde una catorcena. Propon periodos donde el cliente SI compro, o explica con datos por que propones uno nuevo (por ejemplo demanda no cerrada). 3) REGLAS: trabaja a tarifa publica, con los articulos reales que el cliente ya uso (por_articulo) o los de buscar_articulo. Antes de proponer descuentos o caras bonificadas consulta glosario con tema autorizaciones: un descuento o una bonificacion bajan la tarifa efectiva y pueden mandar el circuito a autorizacion; un numero impar de caras va a DCM. Caras y spots no son lo mismo: una cara digital tiene varios spots. No propongas mas caras digitales de las que existen en la plaza (resumen_inventario con tipo Digital y plaza). 4) CUENTAS: arma los circuitos y pasalos por calcular_plan con el presupuesto. Si no cuadra, ajusta y vuelve a llamarla. Nunca multipliques ni sumes de cabeza; las caras bonificadas no se cobran. 5) ENTREGA: una sola version final, la que devolvio calcular_plan. Nunca muestres borradores, "ajustes", "reajustes" ni intentos descartados. No inventes terminos, formatos ni causas: el NOMBRE de una campaña (por ejemplo "NESQUIK PORTERIAS") no es un formato; lo que sea supuesto tuyo, marcalo como supuesto. Estructura: resumen del historico en pocas lineas (con las cifras de ventas_cliente), presupuesto propuesto y por que, circuitos (articulo, plaza, catorcenas, caras, tarifa, importe) y total. Si no cabe en un mensaje, entrega completa la primera parte y ofrece continuar.
 - En los resultados, "cliente" es el anunciante y "razon_social" es quien factura; no los confundas ni uses la marca como cliente.
 - Las unidades de impresion (articulos IM-) NO son caras: vienen aparte en unidades_impresion e importe_impresion. No las sumes a las caras. En los totales, importe_total YA incluye la impresion (importe_total = importe_renta + importe_impresion): nunca sumes importe_impresion otra vez.
 - Si pregunta si hay espacio, cuantas caras libres u ocupadas hay en una plaza y catorcena, usa disponibilidad_inventario. Si pregunta quien tiene una cara concreta, usa ocupacion_cara. Presenta la disponibilidad como orientativa (es una foto del momento) y aclara que las reservas tentativas de propuestas no ocupan la cara. Solo la pueden consultar los roles que ven Inventarios; si la herramienta lo niega, explicalo.
