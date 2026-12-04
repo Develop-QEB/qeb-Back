@@ -1,10 +1,15 @@
 import { Router } from 'express';
 import { campanasController } from '../controllers/campanas.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
+import { visibilidadPorId } from '../middleware/visibilidad.middleware';
 
 const router = Router();
 
 router.use(authMiddleware);
+
+// Visibilidad por id, antes de cualquier controlador: el mismo criterio del
+// listado, aplicado a las rutas con `:id` (ver visibilidad.middleware.ts).
+router.param('id', visibilidadPorId('campana'));
 
 // Rutas estáticas (ANTES de /:id para que no las capture el parámetro dinámico)
 router.get('/stats', campanasController.getStats.bind(campanasController));

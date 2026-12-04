@@ -1,11 +1,16 @@
 import { Router } from 'express';
 import { propuestasController } from '../controllers/propuestas.controller';
 import { authMiddleware } from '../middleware/auth.middleware';
+import { visibilidadPorId } from '../middleware/visibilidad.middleware';
 import { uploadGeneral } from '../middleware/upload.middleware';
 
 const router = Router();
 
 router.use(authMiddleware);
+
+// Visibilidad por id, antes de cualquier controlador: el mismo criterio del
+// listado, aplicado a las rutas con `:id` (ver visibilidad.middleware.ts).
+router.param('id', visibilidadPorId('propuesta'));
 
 // GET routes - specific routes before generic /:id
 router.get('/', propuestasController.getAll.bind(propuestasController));

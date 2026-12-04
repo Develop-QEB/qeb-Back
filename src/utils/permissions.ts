@@ -425,3 +425,55 @@ export async function getVisiblePropuestaIds(
   cache.set(cacheKey, ids, 2 * 60 * 1000);
   return ids;
 }
+
+/**
+ * ¿Puede este usuario ver ESTA propuesta?
+ *
+ * Es exactamente el mismo criterio que ya aplica el listado (`getAll`), las
+ * estadísticas y el versionario: visibilidad total por rol, red de trabajo
+ * para los roles de equipo, y participación (creador o asignado) para los
+ * demás. Lo único nuevo es exponerlo como guard de UN registro, porque las
+ * rutas por id lo traían olvidado: pedían sesión pero no revisaban de quién
+ * era la propuesta, así que cualquier usuario con cuenta podía leer cliente,
+ * CUIC, asesor, precio e inventario de cualquier propuesta recorriendo ids.
+ *
+ * Sobre la caché: `getVisiblePropuestaIds` guarda 2 minutos. Si sale que no,
+ * se tira esa entrada y se vuelve a preguntar UNA vez. Así, a quien le acaban
+ * de asignar la propuesta no se le niega la entrada durante el rezago de la
+ * caché — que en un listado solo se ve como "todavía no aparece", pero en una
+ * pantalla de detalle se vería como un error.
+ */
+export async function puedeVerPropuesta(
+  prisma: PrismaClient,
+  propuestaId: number,
+  userId?: number | null,
+  rol?: string | null
+): Promise<boolean> {
+  if (!Number.isFinite(propuestaId)) return true; // no es un id numérico: que resuelva la ruta
+  if (!userId) return false;
+  if (hasFullVisibility(rol || '')) return true;
+
+  const teamIds = hasTeamVisibility(rol || '') ? await getTeamMemberIds(prisma, userId) : undefined;
+  if ((await getVisiblePropuestaIds(prisma, userId, teamIds)).includes(propuestaId)) return true;
+
+  cache.delete(`visible_propuestas:${userId}`);
+  return (await getVisiblePropuestaIds(prisma, userId, teamIds)).includes(propuestaId);
+}
+
+/** Igual que `puedeVerPropuesta`, para campañas. */
+export async function puedeVerCampana(
+  prisma: PrismaClient,
+  campanaId: number,
+  userId?: number | null,
+  rol?: string | null
+): Promise<boolean> {
+  if (!Number.isFinite(campanaId)) return true;
+  if (!userId) return false;
+  if (hasFullVisibility(rol || '')) return true;
+
+  const teamIds = hasTeamVisibility(rol || '') ? await getTeamMemberIds(prisma, userId) : undefined;
+  if ((await getVisibleCampanaIds(prisma, userId, teamIds)).includes(campanaId)) return true;
+
+  cache.delete(`visible_campanas:${userId}`);
+  return (await getVisibleCampanaIds(prisma, userId, teamIds)).includes(campanaId);
+}
