@@ -466,6 +466,37 @@ export async function reenviarPruebaRechazada(input: {
         console.error('[pruebasColor.reenviar] enlazar tarea_revision_id falló:', e);
       }
     }
+    // Jos 2026-12-07: multi-carpeta — si la prueba pertenece a un articulo
+    // (carpeta), la carpeta sigue apuntando a la vieja tarea de Revision.
+    // Apuntamos la carpeta a la nueva tarea y enriquecemos el contenido con
+    // esMultiCarpeta + carpetas[] para que el modal detecte multi-carpeta.
+    if (nuevaTareaId && prueba.carpeta_id) {
+      try {
+        await prisma.prueba_color_carpeta.update({
+          where: { id: prueba.carpeta_id },
+          data: { tarea_revision_id: nuevaTareaId },
+        });
+        const carp = await prisma.prueba_color_carpeta.findFirst({
+          where: { id: prueba.carpeta_id, deleted_at: null },
+          select: { id: true, nombre_articulo: true, enlace_cliente: true, enlace_interno: true },
+        });
+        if (carp) {
+          const t = await prisma.tareas.findUnique({ where: { id: nuevaTareaId }, select: { contenido: true } });
+          let contenidoObj: Record<string, unknown> = {};
+          try { if (t?.contenido) contenidoObj = JSON.parse(t.contenido); } catch { /* noop */ }
+          contenidoObj.esMultiCarpeta = true;
+          contenidoObj.carpetas = [{
+            id: carp.id,
+            nombre: carp.nombre_articulo,
+            enlaceCliente: carp.enlace_cliente,
+            enlaceInterno: carp.enlace_interno,
+          }];
+          await prisma.tareas.update({ where: { id: nuevaTareaId }, data: { contenido: JSON.stringify(contenidoObj) } });
+        }
+      } catch (e) {
+        console.error('[pruebasColor.reenviar] vincular carpeta a nueva Revision falló:', e);
+      }
+    }
   } catch (e) {
     console.error('[pruebasColor.reenviar] crearTareaRevisionArte falló:', e);
   }
