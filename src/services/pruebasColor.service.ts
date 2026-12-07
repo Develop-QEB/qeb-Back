@@ -595,6 +595,52 @@ export async function reenviarPruebasBatch(input: {
     console.error('[pruebasColor.reenviarBatch] crear tarea Revisión batch falló:', e);
   }
 
+  // Jos 2026-12-07: multi-carpeta — las carpetas (prueba_color_carpeta)
+  // seguían apuntando a la vieja tarea Revisión, así que al abrir la
+  // nueva tarea el modal no detectaba multi-carpeta y mostraba los artes
+  // en una lista plana sin tabs. Apuntamos las carpetas a la nueva tarea y
+  // enriquecemos el contenido con esMultiCarpeta + carpetas[] para que el
+  // modal AtenderRevisionBatchModal detecte el modo multi-carpeta vía
+  // tarea.contenido (path primario) y vía pruebas.carpeta_id (fallback).
+  if (nuevaTareaId) {
+    try {
+      const carpetaIdsPruebas = Array.from(new Set(
+        pruebasActualizadas
+          .map(p => p.carpeta_id)
+          .filter((id): id is number => typeof id === 'number' && id > 0),
+      ));
+      if (carpetaIdsPruebas.length > 0) {
+        await prisma.prueba_color_carpeta.updateMany({
+          where: { id: { in: carpetaIdsPruebas }, deleted_at: null },
+          data: { tarea_revision_id: nuevaTareaId },
+        });
+        const carpetasInfo = await prisma.prueba_color_carpeta.findMany({
+          where: { id: { in: carpetaIdsPruebas }, deleted_at: null },
+          select: { id: true, nombre_articulo: true, enlace_cliente: true, enlace_interno: true },
+        });
+        const prev = await prisma.tareas.findUnique({
+          where: { id: nuevaTareaId },
+          select: { contenido: true },
+        });
+        let contenidoObj: Record<string, unknown> = {};
+        try { if (prev?.contenido) contenidoObj = JSON.parse(prev.contenido); } catch { /* noop */ }
+        contenidoObj.esMultiCarpeta = true;
+        contenidoObj.carpetas = carpetasInfo.map(c => ({
+          id: c.id,
+          nombre: c.nombre_articulo,
+          enlaceCliente: c.enlace_cliente,
+          enlaceInterno: c.enlace_interno,
+        }));
+        await prisma.tareas.update({
+          where: { id: nuevaTareaId },
+          data: { contenido: JSON.stringify(contenidoObj) },
+        });
+      }
+    } catch (e) {
+      console.error('[pruebasColor.reenviarBatch] vincular carpetas a nueva Revisión falló:', e);
+    }
+  }
+
   // Cerrar la tarea Corrección batch que estaban atendiendo (busca por
   // pruebaColorIds del contenido que coincida con las ids reenviadas).
   try {
