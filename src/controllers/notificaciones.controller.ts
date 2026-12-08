@@ -384,7 +384,17 @@ export class NotificacionesController {
         // tabla nueva (permite al front mostrar "Ver historial (N)").
         const solicitudes = await prisma.$queryRaw<{ id: number; asesor: string | null; nombre_usuario: string | null; cliente_nombre: string | null; notas_direccion: string | null; notas_direccion_bitacora_count: bigint | number; descripcion_trafico: string | null }[]>`
           SELECT s.id, s.asesor, s.nombre_usuario,
-                 COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), s.razon_social) AS cliente_nombre,
+                 -- Jos 2026-12-08: usar T2_U_Marca (campo "Marca" del
+                 -- cliente) en vez de T0_U_Cliente, porque este ultimo a
+                 -- veces trae valores raros de SAP tipo "ESTAR PROTEGIDO"
+                 -- cuando el registro esta bloqueado. Fallback encadenado
+                 -- por si Marca viene vacia.
+                 COALESCE(
+                   NULLIF(cl.T2_U_Marca, ''),
+                   NULLIF(cl.T2_U_Marca, 'Marca'),
+                   NULLIF(cl.T0_U_Cliente, 'Cliente'),
+                   s.razon_social
+                 ) AS cliente_nombre,
                  COALESCE(
                    (SELECT snd.texto FROM solicitud_nota_direccion snd
                      WHERE snd.id_solicitud = s.id
@@ -666,7 +676,14 @@ export class NotificacionesController {
               (SELECT COUNT(*) FROM solicitud_nota_direccion snd
                 WHERE snd.id_solicitud = s.id) AS notas_direccion_bitacora_count,
               s.descripcion, s.nombre_usuario, s.asesor,
-              COALESCE(NULLIF(cl.T0_U_Cliente, 'Cliente'), s.razon_social) AS cliente_nombre
+              -- Jos 2026-12-08: mismo fix que en el listado — usar T2_U_Marca
+              -- antes que T0_U_Cliente, que a veces trae "ESTAR PROTEGIDO".
+              COALESCE(
+                NULLIF(cl.T2_U_Marca, ''),
+                NULLIF(cl.T2_U_Marca, 'Marca'),
+                NULLIF(cl.T0_U_Cliente, 'Cliente'),
+                s.razon_social
+              ) AS cliente_nombre
             FROM solicitud s
             LEFT JOIN cliente cl ON cl.CUIC = CAST(s.cuic AS UNSIGNED)
             WHERE s.id = ${solId}
