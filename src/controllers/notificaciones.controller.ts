@@ -379,12 +379,11 @@ export class NotificacionesController {
                  -- cliente) en vez de T0_U_Cliente, porque este ultimo a
                  -- veces trae valores raros de SAP tipo "ESTAR PROTEGIDO"
                  -- cuando el registro esta bloqueado. Fallback encadenado
-                 -- por si Marca viene vacia.
+                 -- por si Marca viene vacia o es el placeholder 'Marca'.
                  COALESCE(
-                   NULLIF(cl.T2_U_Marca, ''),
-                   NULLIF(cl.T2_U_Marca, 'Marca'),
-                   NULLIF(cl.T0_U_Cliente, 'Cliente'),
-                   s.razon_social
+                   NULLIF(NULLIF(cl.T2_U_Marca, ''), 'Marca'),
+                   NULLIF(NULLIF(cl.T0_U_Cliente, ''), 'Cliente'),
+                   NULLIF(s.razon_social, '')
                  ) AS cliente_nombre,
                  COALESCE(
                    (SELECT snd.texto FROM solicitud_nota_direccion snd
@@ -670,10 +669,9 @@ export class NotificacionesController {
               -- Jos 2026-12-08: mismo fix que en el listado — usar T2_U_Marca
               -- antes que T0_U_Cliente, que a veces trae "ESTAR PROTEGIDO".
               COALESCE(
-                NULLIF(cl.T2_U_Marca, ''),
-                NULLIF(cl.T2_U_Marca, 'Marca'),
-                NULLIF(cl.T0_U_Cliente, 'Cliente'),
-                s.razon_social
+                NULLIF(NULLIF(cl.T2_U_Marca, ''), 'Marca'),
+                NULLIF(NULLIF(cl.T0_U_Cliente, ''), 'Cliente'),
+                NULLIF(s.razon_social, '')
               ) AS cliente_nombre
             FROM solicitud s
             LEFT JOIN cliente cl ON cl.CUIC = CAST(s.cuic AS UNSIGNED)
