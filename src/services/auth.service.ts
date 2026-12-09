@@ -8,6 +8,27 @@ import { JWT_SECRET, JWT_REFRESH_SECRET } from '../utils/secrets';
 const ACCESS_TOKEN_EXPIRY = '8h';
 const REFRESH_TOKEN_EXPIRY = '7d';
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Normalización de nombres de rol. El `user_role` se guarda copiando el `puesto`,
+// y algunos puestos quedaron escritos distinto al nombre EXACTO que usa el catálogo
+// de permisos del front (permissions.ts): con paréntesis ("Asesor Comercial
+// (Aeropuerto)"), sin acento ("...Facturacion...") o sin ñ ("Disenadores"). Como
+// getPermissions compara con ===, esos usuarios se quedaban sin permisos (solo
+// dashboard). Aquí normalizamos SOLO el rol que se entrega al front; NO se toca la BD.
+const ROLE_CANONICAL: Record<string, string> = {
+  'Asesor Comercial (Aeropuerto)': 'Asesor Comercial Aeropuerto',
+  'Coordinador de Facturacion y Cobranza': 'Coordinador de Facturación y Cobranza',
+  'Analista de Facturacion y Cobranza': 'Analista de Facturación y Cobranza',
+  'Coordinador de Diseno': 'Coordinador de Diseño',
+  'Disenadores': 'Diseñadores',
+  'Call Center (CON)': 'Call Center CON',
+};
+
+export function canonicalizeRole(rol: string | null | undefined): string {
+  if (!rol) return rol ?? '';
+  return ROLE_CANONICAL[rol] ?? rol;
+}
+
 export interface RegisterData {
   nombre: string;
   correo: string;
@@ -101,7 +122,7 @@ export class AuthService {
     const payload: JwtPayload = {
       userId: user.id,
       email: user.correo_electronico,
-      rol: user.user_role,
+      rol: canonicalizeRole(user.user_role),
       nombre: user.nombre, // Add name to payload
     };
 
@@ -117,7 +138,7 @@ export class AuthService {
       id: user.id,
       nombre: user.nombre,
       email: user.correo_electronico,
-      rol: user.user_role,
+      rol: canonicalizeRole(user.user_role),
       area: user.area || '',
       puesto: user.puesto || '',
       foto_perfil: user.foto_perfil,
@@ -162,7 +183,7 @@ export class AuthService {
     const payload: JwtPayload = {
       userId: user.id,
       email: user.correo_electronico,
-      rol: user.user_role,
+      rol: canonicalizeRole(user.user_role),
       nombre: user.nombre,
     };
 
@@ -176,7 +197,7 @@ export class AuthService {
         id: user.id,
         nombre: user.nombre,
         email: user.correo_electronico,
-        rol: user.user_role,
+        rol: canonicalizeRole(user.user_role),
         area: user.area || '',
         puesto: user.puesto || '',
         foto_perfil: user.foto_perfil,
@@ -205,7 +226,7 @@ export class AuthService {
       const payload: JwtPayload = {
         userId: user.id,
         email: user.correo_electronico,
-        rol: user.user_role,
+        rol: canonicalizeRole(user.user_role),
         nombre: user.nombre,
       };
 
@@ -268,7 +289,7 @@ export class AuthService {
       id: user.id,
       nombre: user.nombre,
       email: user.correo_electronico,
-      rol: user.user_role,
+      rol: canonicalizeRole(user.user_role),
       area: user.area,
       puesto: user.puesto,
       foto_perfil: user.foto_perfil,
@@ -304,7 +325,7 @@ export class AuthService {
       id: updated.id,
       nombre: updated.nombre,
       email: updated.correo_electronico,
-      rol: updated.user_role,
+      rol: canonicalizeRole(updated.user_role),
       area: updated.area,
       puesto: updated.puesto,
       foto_perfil: updated.foto_perfil,
@@ -335,7 +356,7 @@ export class AuthService {
       id: updated.id,
       nombre: updated.nombre,
       email: updated.correo_electronico,
-      rol: updated.user_role,
+      rol: canonicalizeRole(updated.user_role),
       area: updated.area,
       puesto: updated.puesto,
       foto_perfil: updated.foto_perfil,
