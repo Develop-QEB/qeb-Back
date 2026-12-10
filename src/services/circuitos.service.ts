@@ -7,7 +7,7 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { parseCircuitoDigital } from '../lib/circuitos';
 import { articuloUDCPantallas, udcPantallaNum } from '../lib/udc';
-import { ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL } from './inventario-bloqueo.service';
+import { ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, sqlInventarioNoUtilizableEnRango } from './inventario-bloqueo.service';
 import { registrarReservaCreada } from './conflictos-live.service';
 
 const prisma = new PrismaClient();
@@ -565,6 +565,87 @@ export async function liberarReservasCircuitoPorEdicion(
     });
   }
   return { liberadas, caraIds };
+}
+
+/**
+ * ¿La cara pertenece a una propuesta/campaña UDC? (solicitud.sap_database = 'UDC'
+ * o, de respaldo, cliente UDC por sap_database / CardCode "UDC*").
+ */
+export async function esCaraUdc(
+  client: Prisma.TransactionClient | PrismaClient,
+  caraId: number,
+): Promise<boolean> {
+  const rows = await client.$queryRawUnsafe<{ sl_db: string | null; cl_db: string | null; card: string | null }[]>(
+    `SELECT sl.sap_database AS sl_db, cl.sap_database AS cl_db, sl.card_code AS card
+       FROM solicitudCaras sc
+       JOIN propuesta pr ON pr.id = CAST(sc.idquote AS UNSIGNED)
+       LEFT JOIN solicitud sl ON sl.id = pr.solicitud_id
+       LEFT JOIN cliente cl ON cl.id = pr.cliente_id
+      WHERE sc.id = ?
+      LIMIT 1`,
+    caraId,
+  );
+  const r = rows[0];
+  if (!r) return false;
+  const up = (v: string | null) => String(v || '').trim().toUpperCase();
+  return up(r.sl_db) === 'UDC' || up(r.cl_db) === 'UDC' || up(r.card).startsWith('UDC');
+}
+
+/**
+ * UDC: al cambiar el PERIODO de un circuito, MUEVE sus reservas al periodo nuevo
+ * en vez de liberarlas (petición UDC dic-2026: que el flujo no dependa de Gestión
+ * de Inventario para re-reservar). Solo aplica a la cara editada (su pareja RT/BF
+ * se mueve cuando a ella también le cambia el periodo).
+ *
+ * - UDC es digital con cupo ilimitado: no hay choque de ocupación que revisar.
+ * - Sí se respeta el candado de estatus del inventario: las pantallas No
+ *   Disponible/Bloqueado/Inhabilitado/Inactivo en el rango nuevo se LIBERAN
+ *   (soft-delete) y se reportan; el resto se re-apunta al calendario del periodo
+ *   nuevo (mensual: el rango completo, igual que la reserva manual).
+ * - Candado APS: igual que la liberación, con APS asignado no se puede mover.
+ *
+ * Debe correr en el mismo `tx` que actualiza el periodo del sc.
+ */
+export async function moverReservasCaraUdcPorPeriodo(
+  tx: Prisma.TransactionClient,
+  caraId: number,
+  nuevoInicio: Date | string,
+  nuevoFin: Date | string,
+): Promise<{ movidas: number; liberadas: number }> {
+  const activas = await tx.reservas.findMany({
+    where: { solicitudCaras_id: caraId, deleted_at: null },
+    select: { id: true, APS: true },
+  });
+  if (activas.length === 0) return { movidas: 0, liberadas: 0 };
+  if (activas.some((r) => (r.APS || 0) > 0)) {
+    throw new Error('No se puede cambiar el periodo: el circuito tiene APS asignado.');
+  }
+
+  const ini = new Date(nuevoInicio);
+  const fin = new Date(nuevoFin);
+  const ids = activas.map((r) => r.id);
+  const ph = ids.map(() => '?').join(',');
+  // reservas.inventario_id = espacio_inventario.id; se resuelve al inventario.
+  const noUtilizables = await tx.$queryRawUnsafe<{ id: number }[]>(
+    `SELECT r.id
+       FROM reservas r
+       JOIN espacio_inventario e ON e.id = r.inventario_id
+       JOIN inventarios i ON i.id = e.inventario_id
+      WHERE r.id IN (${ph})
+        AND ${sqlInventarioNoUtilizableEnRango('i', '?', '?')}`,
+    ...ids, ini, fin,
+  );
+  const idsLiberar = new Set(noUtilizables.map((r) => Number(r.id)));
+  const idsMover = ids.filter((id) => !idsLiberar.has(id));
+
+  if (idsLiberar.size > 0) {
+    await tx.reservas.updateMany({ where: { id: { in: [...idsLiberar] } }, data: { deleted_at: new Date() } });
+  }
+  if (idsMover.length > 0) {
+    const cal = await resolverCalendarioReserva(tx, ini, fin, true);
+    await tx.reservas.updateMany({ where: { id: { in: idsMover } }, data: { calendario_id: cal.id } });
+  }
+  return { movidas: idsMover.length, liberadas: idsLiberar.size };
 }
 
 /**

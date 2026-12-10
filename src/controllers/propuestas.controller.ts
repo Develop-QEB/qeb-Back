@@ -11,7 +11,7 @@ import {
   conservarAprobacionSiIncrementa,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena, esCaraUdc, moverReservasCaraUdcPorPeriodo } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, esInventarioNoUtilizable, sqlInventarioNoUtilizableEnRango, inventarioNoUtilizableEnRango, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
 import { registrarPaseVentasSeguro } from '../services/pase-ventas.service';
@@ -5174,9 +5174,18 @@ export class PropuestasController {
 
       let updatedCara;
       let reservasLiberadasUp = 0;
+      let reservasMovidasUp = 0;
+      // Periodo nuevo efectivo (anclado) para mover reservas UDC.
+      const nuevoIniUp = _scPerUp ? _scPerUp.inicio : (inicio_periodo ? new Date(inicio_periodo) : currentCara.inicio_periodo);
+      const nuevoFinUp = _scPerUp ? _scPerUp.fin : (fin_periodo ? new Date(fin_periodo) : currentCara.fin_periodo);
       try {
         updatedCara = await prisma.$transaction(async (tx) => {
-          if (periodoCambioUp || articuloCambioUp) {
+          if (periodoCambioUp && !articuloCambioUp && nuevoIniUp && nuevoFinUp && await esCaraUdc(tx, parseInt(caraId))) {
+            // UDC: las reservas se MUEVEN al periodo nuevo en vez de liberarse.
+            const r = await moverReservasCaraUdcPorPeriodo(tx, parseInt(caraId), nuevoIniUp, nuevoFinUp);
+            reservasMovidasUp = r.movidas;
+            reservasLiberadasUp = r.liberadas;
+          } else if (periodoCambioUp || articuloCambioUp) {
             const { liberadas } = await liberarReservasCircuitoPorEdicion(tx, parseInt(caraId), motivoLiberacionUp);
             reservasLiberadasUp = liberadas;
           }
@@ -5219,6 +5228,17 @@ export class PropuestasController {
             accion: `Liberación de reservas por cambio de ${motivoLiberacionUp}`,
             fecha_hora: new Date(),
             detalles: JSON.stringify({ usuario: userName, origen: 'propuesta', motivo: motivoLiberacionUp, reservas_liberadas: reservasLiberadasUp }),
+          },
+        });
+      }
+      if (reservasMovidasUp > 0 && currentCara.idquote) {
+        await prisma.historial.create({
+          data: {
+            tipo: 'Propuesta',
+            ref_id: parseInt(currentCara.idquote) || 0,
+            accion: 'Reservas movidas al nuevo periodo (UDC)',
+            fecha_hora: new Date(),
+            detalles: JSON.stringify({ usuario: userName, origen: 'propuesta', cara_id: parseInt(caraId), reservas_movidas: reservasMovidasUp, reservas_liberadas: reservasLiberadasUp }),
           },
         });
       }
@@ -5787,6 +5807,7 @@ export class PropuestasController {
       // Timeout extendido: con grupos masivos puede iterar 10+ caras,
       // cada una con evaluarAutorizacion + redistribuirReservasCircuito.
       let totalReservasLiberadas = 0;
+      let totalReservasMovidasUdc = 0;
       const motivosLiberacion = new Set<string>();
       const updatedCaras = await prisma.$transaction(async (tx) => {
         const results = [];
@@ -5808,7 +5829,15 @@ export class PropuestasController {
             (!!data.fin_periodo && (!currentCara.fin_periodo || new Date(data.fin_periodo).getTime() !== new Date(currentCara.fin_periodo).getTime()))
           );
           const articuloCambioP = !!currentCara && !!data.articulo && data.articulo !== currentCara.articulo;
-          if (periodoCambioP || articuloCambioP) {
+          const nuevoIniP = data.inicio_periodo ? new Date(data.inicio_periodo) : currentCara?.inicio_periodo;
+          const nuevoFinP = data.fin_periodo ? new Date(data.fin_periodo) : currentCara?.fin_periodo;
+          if (periodoCambioP && !articuloCambioP && nuevoIniP && nuevoFinP && await esCaraUdc(tx, parseInt(caraId))) {
+            // UDC: las reservas se MUEVEN al periodo nuevo en vez de liberarse.
+            const r = await moverReservasCaraUdcPorPeriodo(tx, parseInt(caraId), nuevoIniP, nuevoFinP);
+            totalReservasMovidasUdc += r.movidas;
+            totalReservasLiberadas += r.liberadas;
+            if (r.liberadas > 0) motivosLiberacion.add('periodo (inventario no disponible)');
+          } else if (periodoCambioP || articuloCambioP) {
             const motivoP = periodoCambioP ? 'periodo' : 'artículo';
             const { liberadas } = await liberarReservasCircuitoPorEdicion(tx, parseInt(caraId), motivoP);
             totalReservasLiberadas += liberadas;
@@ -5971,6 +6000,17 @@ export class PropuestasController {
             accion: `Liberación de reservas por cambio de ${motivosTxt}`,
             fecha_hora: new Date(),
             detalles: JSON.stringify({ usuario: userName, origen: 'propuesta', motivo: motivosTxt, reservas_liberadas: totalReservasLiberadas }),
+          },
+        });
+      }
+      if (totalReservasMovidasUdc > 0) {
+        await prisma.historial.create({
+          data: {
+            tipo: 'Propuesta',
+            ref_id: parseInt(id as string) || 0,
+            accion: 'Reservas movidas al nuevo periodo (UDC)',
+            fecha_hora: new Date(),
+            detalles: JSON.stringify({ usuario: userName, origen: 'propuesta', reservas_movidas: totalReservasMovidasUdc }),
           },
         });
       }
