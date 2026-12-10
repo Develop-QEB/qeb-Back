@@ -2959,12 +2959,26 @@ export async function aprobarCambioPeriodoCampana(
 
   // Aplicar: liberar reservas del grupo (cara + pareja RT/BF) y mover el periodo.
   // liberarReservasCircuitoPorEdicion resuelve el grupo y lanza si hay APS.
-  const { liberarReservasCircuitoPorEdicion } = await import('./circuitos.service');
+  // UDC: en vez de liberar, las reservas del grupo se MUEVEN al periodo nuevo.
+  const { liberarReservasCircuitoPorEdicion, esCaraUdc, moverReservasCaraUdcPorPeriodo } = await import('./circuitos.service');
   const grupoIds = new Set<number>();
   let reservasLiberadas = 0;
   let idquote = '';
   await prisma.$transaction(async (tx) => {
     for (const cid of caraIdsTarea) {
+      if (await esCaraUdc(tx, cid)) {
+        const cara = await tx.solicitudCaras.findUnique({ where: { id: cid }, select: { grupo_rt_bf: true } });
+        const ids = cara?.grupo_rt_bf
+          ? (await tx.solicitudCaras.findMany({ where: { grupo_rt_bf: cara.grupo_rt_bf }, select: { id: true } })).map((c) => c.id)
+          : [cid];
+        for (const x of ids) {
+          if (grupoIds.has(x)) continue;
+          const r = await moverReservasCaraUdcPorPeriodo(tx, x, inicioNuevo!, finNuevo!);
+          reservasLiberadas += r.liberadas;
+          grupoIds.add(x);
+        }
+        continue;
+      }
       const { liberadas, caraIds } = await liberarReservasCircuitoPorEdicion(tx, cid, 'periodo');
       reservasLiberadas += liberadas;
       caraIds.forEach((x) => grupoIds.add(x));

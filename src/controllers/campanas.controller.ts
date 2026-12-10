@@ -23,7 +23,7 @@ import {
   TIPO_AUTORIZACION_CAMBIO_PERIODO,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena } from '../services/circuitos.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena, esCaraUdc, moverReservasCaraUdcPorPeriodo } from '../services/circuitos.service';
 import { aplicarHookRecepcion, aplicarHookInstalacion, registrarMovimiento } from '../services/almacenArtes.service';
 import { normalizaHoraHHMM } from '../utils/dateHelper';
 import { getEspaciosBloqueados, createReservaConLock, desplazarTentativasEnEspacios, notificarReservasDesplazadas, ESTATUS_FIRME, ESTATUS_TENTATIVO, esInventarioNoUtilizable, sqlInventarioNoUtilizableEnRango, inventarioNoUtilizableEnRango, InventarioCamposBloqueo } from '../services/inventario-bloqueo.service';
@@ -12731,9 +12731,17 @@ export class CampanasController {
 
       let cara;
       let reservasLiberadasUpd = 0;
+      let reservasMovidasUpd = 0;
+      const nuevoIniUpd = (updateData.inicio_periodo as Date | undefined) ?? currentCaraFull?.inicio_periodo;
+      const nuevoFinUpd = (updateData.fin_periodo as Date | undefined) ?? currentCaraFull?.fin_periodo;
       try {
         cara = await prisma.$transaction(async (tx) => {
-          if (periodoCambioUpd || articuloCambioUpd) {
+          if (periodoCambioUpd && !articuloCambioUpd && nuevoIniUpd && nuevoFinUpd && await esCaraUdc(tx, parseInt(caraId))) {
+            // UDC: las reservas se MUEVEN al periodo nuevo en vez de liberarse.
+            const r = await moverReservasCaraUdcPorPeriodo(tx, parseInt(caraId), nuevoIniUpd, nuevoFinUpd);
+            reservasMovidasUpd = r.movidas;
+            reservasLiberadasUpd = r.liberadas;
+          } else if (periodoCambioUpd || articuloCambioUpd) {
             const { liberadas } = await liberarReservasCircuitoPorEdicion(tx, parseInt(caraId), motivoLiberacionUpd);
             reservasLiberadasUpd = liberadas;
           }
@@ -12755,6 +12763,17 @@ export class CampanasController {
             accion: `Liberación de reservas por cambio de ${motivoLiberacionUpd}`,
             fecha_hora: new Date(),
             detalles: JSON.stringify({ usuario: userName, origen: 'campaña', motivo: motivoLiberacionUpd, reservas_liberadas: reservasLiberadasUpd }),
+          },
+        });
+      }
+      if (reservasMovidasUpd > 0 && currentCara.idquote) {
+        await prisma.historial.create({
+          data: {
+            tipo: 'Campaña',
+            ref_id: parseInt(currentCara.idquote) || 0,
+            accion: 'Reservas movidas al nuevo periodo (UDC)',
+            fecha_hora: new Date(),
+            detalles: JSON.stringify({ usuario: userName, origen: 'campaña', cara_id: parseInt(caraId), reservas_movidas: reservasMovidasUpd, reservas_liberadas: reservasLiberadasUpd }),
           },
         });
       }
@@ -13384,7 +13403,14 @@ export class CampanasController {
             (!!data.fin_periodo && (!currentCara.fin_periodo || new Date(data.fin_periodo).getTime() !== new Date(currentCara.fin_periodo).getTime()))
           );
           const articuloCambioBk = !!currentCara && !!data.articulo && data.articulo !== currentCara.articulo;
-          if (periodoCambioBk || articuloCambioBk) {
+          const nuevoIniBk = data.inicio_periodo ? new Date(data.inicio_periodo) : currentCara?.inicio_periodo;
+          const nuevoFinBk = data.fin_periodo ? new Date(data.fin_periodo) : currentCara?.fin_periodo;
+          if (periodoCambioBk && !articuloCambioBk && nuevoIniBk && nuevoFinBk && await esCaraUdc(tx, parseInt(caraId))) {
+            // UDC: las reservas se MUEVEN al periodo nuevo en vez de liberarse.
+            const r = await moverReservasCaraUdcPorPeriodo(tx, parseInt(caraId), nuevoIniBk, nuevoFinBk);
+            totalReservasLiberadas += r.liberadas;
+            if (r.liberadas > 0) motivosLiberacion.add('periodo (inventario no disponible)');
+          } else if (periodoCambioBk || articuloCambioBk) {
             const motivoBk = periodoCambioBk ? 'periodo' : 'artículo';
             const { liberadas } = await liberarReservasCircuitoPorEdicion(tx, parseInt(caraId), motivoBk);
             totalReservasLiberadas += liberadas;
