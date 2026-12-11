@@ -767,6 +767,36 @@ async function resolverCampaniaIdDePropuesta(propuestaId: number): Promise<numbe
 // Feedback Jos 2026-09-25: la prueba de color arranca con revisión del
 // arte, y solo cuando se aprueba se genera la tarea de Seguimiento para
 // el analista que la solicitó.
+// Jos 2026-11-30 / 2026-12-03: en la info del artículo debe salir la PLAZA
+// (campo del inventario, ej. "CIUDAD DE MÉXICO"), no el listado de ciudades
+// de solicitudCaras. La tabla no tiene columna plaza: se resuelve igual que
+// en campañas — plaza del inventario ya reservado y, si el circuito aún no
+// tiene reservas (propuesta), la plaza del inventario cuyo municipio coincide
+// con la primera ciudad del circuito. Si nada resuelve, cae a `ciudad`.
+async function resolverPlazaCircuito(scId: number, ciudadFallback: string | null): Promise<string | null> {
+  try {
+    const rows = await prisma.$queryRawUnsafe<{ plaza: string | null }[]>(
+      `SELECT COALESCE(
+         (SELECT MIN(inv.plaza) FROM reservas rsv
+            INNER JOIN espacio_inventario epIn ON epIn.id = rsv.inventario_id
+            INNER JOIN inventarios inv ON inv.id = epIn.inventario_id
+          WHERE rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL
+            AND inv.plaza IS NOT NULL AND inv.plaza != ''),
+         (SELECT inv_pl.plaza FROM inventarios inv_pl
+          WHERE inv_pl.municipio = SUBSTRING_INDEX(sc.ciudad, ',', 1)
+            AND inv_pl.plaza IS NOT NULL AND inv_pl.plaza != '' LIMIT 1)
+       ) AS plaza
+       FROM solicitudCaras sc WHERE sc.id = ?`,
+      scId,
+    );
+    const plaza = (rows[0]?.plaza || '').trim();
+    return plaza || ciudadFallback;
+  } catch (e) {
+    console.warn('[pruebasColor] resolverPlazaCircuito falló, se usa ciudad:', e);
+    return ciudadFallback;
+  }
+}
+
 // Feedback Jos 2026-10-02: mientras la prueba vive en propuesta las tareas
 // NO deben aparecer en el gestor de artes de la campaña (que aún no
 // existe); se consumen desde la ventana de prueba de color via los
@@ -815,7 +845,8 @@ async function crearTareaRevisionArte(
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now); fechaFin.setDate(fechaFin.getDate() + 3);
 
-  const detalleCircuito = [articulo, formato, ciudad].filter(Boolean).join(' · ') || `#${scId}`;
+  const plaza = await resolverPlazaCircuito(scId, ciudad);
+  const detalleCircuito = [articulo, formato, plaza].filter(Boolean).join(' · ') || `#${scId}`;
 
   const nombreArteSafe = nombreArte || 'sin nombre';
   const pruebaIdsBatch = extras?.pruebaIdsBatch && extras.pruebaIdsBatch.length > 1
@@ -1270,8 +1301,9 @@ async function crearTareaSeguimiento(
     where: { id: prueba.sc_id },
     select: { articulo: true, formato: true, ciudad: true, estados: true },
   });
+  const plazaSeguimiento = sc ? await resolverPlazaCircuito(prueba.sc_id, sc.ciudad || sc.estados) : null;
   const detalleCircuito = sc
-    ? [sc.articulo, sc.formato, sc.ciudad || sc.estados].filter(Boolean).join(' · ')
+    ? [sc.articulo, sc.formato, plazaSeguimiento].filter(Boolean).join(' · ')
     : `#${prueba.sc_id}`;
 
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));

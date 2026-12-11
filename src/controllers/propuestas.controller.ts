@@ -1046,9 +1046,46 @@ export class PropuestasController {
       });
       const enFiltroDg = filtroDgAbierto > 0;
 
+      // Jos 2026-11-30 / 2026-12-03 (#1216760439486661): el modal de Prueba de
+      // Color / Revisión Anticipada muestra la "Plaza" del circuito y caía a
+      // `ciudad` (listado de municipios) porque este endpoint no la devolvía.
+      // solicitudCaras no tiene columna plaza; se resuelve igual que en
+      // campañas: plaza del inventario ya reservado y, si el circuito aún no
+      // tiene reservas, la plaza del inventario cuyo municipio coincide con la
+      // primera ciudad del circuito. Si falla, el front sigue cayendo a ciudad.
+      const plazaPorCara = new Map<number, string>();
+      if (caras.length > 0) {
+        try {
+          const ids = caras.map(c => c.id);
+          const ph = ids.map(() => '?').join(',');
+          const rows = await prisma.$queryRawUnsafe<{ sc_id: number; plaza: string | null }[]>(
+            `SELECT sc.id AS sc_id,
+                    COALESCE(
+                      (SELECT MIN(inv.plaza) FROM reservas rsv
+                         INNER JOIN espacio_inventario epIn ON epIn.id = rsv.inventario_id
+                         INNER JOIN inventarios inv ON inv.id = epIn.inventario_id
+                       WHERE rsv.solicitudCaras_id = sc.id AND rsv.deleted_at IS NULL
+                         AND inv.plaza IS NOT NULL AND inv.plaza != ''),
+                      (SELECT inv_pl.plaza FROM inventarios inv_pl
+                       WHERE inv_pl.municipio = SUBSTRING_INDEX(sc.ciudad, ',', 1)
+                         AND inv_pl.plaza IS NOT NULL AND inv_pl.plaza != '' LIMIT 1)
+                    ) AS plaza
+             FROM solicitudCaras sc
+             WHERE sc.id IN (${ph})`,
+            ...ids,
+          );
+          for (const r of rows) {
+            const p = (r.plaza || '').trim();
+            if (p) plazaPorCara.set(Number(r.sc_id), p);
+          }
+        } catch (e) {
+          console.warn('[propuestas.getCaras] no se pudo resolver plaza por circuito:', e);
+        }
+      }
+
       res.json({
         success: true,
-        data: caras.map(c => ({ ...c, en_filtro_dg: enFiltroDg })),
+        data: caras.map(c => ({ ...c, plaza: plazaPorCara.get(c.id) ?? null, en_filtro_dg: enFiltroDg })),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al obtener caras de propuesta';
