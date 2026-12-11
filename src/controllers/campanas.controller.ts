@@ -7906,12 +7906,77 @@ export class CampanasController {
         select: {
           tipo: true,
           titulo: true,
+          estatus: true,
           id_asignado: true,
           campania_id: true,
           id_propuesta: true,
           id_solicitud: true,
+          ids_reservas: true,
+          contenido: true,
         },
       });
+
+      // Bug Asana #1212503441546170 (Jos 2026-12-10): una Revisión de artes
+      // del Gestor quedó 'Atendido' sin que se aprobara/rechazara ningún arte
+      // (el modal se finalizó con 0 artes cargados) y las reservas quedaron
+      // ancladas en "Sin revisar" con la tarea ya cerrada. Defensa en el back:
+      // una Revisión del Gestor solo puede cerrarse si alguna de sus reservas
+      // ya tiene decisión (Aprobado/Rechazado) o existe una Corrección
+      // posterior sobre esas reservas (decisión 'pendiente'). Las Revisiones
+      // de Prueba de Color / Revisión Anticipada (contenido con pruebaColorIds)
+      // se cierran por su propio servicio y quedan fuera de esta regla.
+      const ESTATUS_CIERRE_REVISION = ['Atendido', 'Completado', 'Finalizada'];
+      const esRevisionGestor = !!tareaPrevia
+        && ['Revisión de artes', 'Revision de artes'].includes(tareaPrevia.tipo || '')
+        && !/pruebaColorId/i.test(tareaPrevia.contenido || '');
+      if (
+        esRevisionGestor
+        && typeof estatus === 'string'
+        && ESTATUS_CIERRE_REVISION.includes(estatus)
+        && !ESTATUS_CIERRE_REVISION.includes(tareaPrevia?.estatus || '')
+      ) {
+        const idsRevision = String(tareaPrevia?.ids_reservas || '')
+          .replace(/\*/g, ',')
+          .split(',')
+          .map(s => parseInt(s.trim()))
+          .filter(n => Number.isFinite(n) && n > 0);
+        if (idsRevision.length > 0) {
+          const ph = idsRevision.map(() => '?').join(',');
+          const reservasRevision = await prisma.$queryRawUnsafe<{ id: number; arte_aprobado: string | null }[]>(
+            `SELECT id, arte_aprobado FROM reservas WHERE id IN (${ph}) AND deleted_at IS NULL`,
+            ...idsRevision,
+          );
+          const conDecision = reservasRevision.some(r =>
+            ['aprobado', 'rechazado'].includes(String(r.arte_aprobado || '').trim().toLowerCase())
+          );
+          let conCorreccion = false;
+          if (reservasRevision.length > 0 && !conDecision) {
+            const correcciones = await prisma.tareas.findMany({
+              where: {
+                campania_id: tareaPrevia?.campania_id ?? parseInt(id),
+                tipo: { in: ['Correccion', 'Corrección'] },
+                id: { gt: parseInt(tareaId) },
+              },
+              select: { id: true, ids_reservas: true },
+            });
+            conCorreccion = correcciones.some(c =>
+              String(c.ids_reservas || '')
+                .replace(/\*/g, ',')
+                .split(',')
+                .map(s => parseInt(s.trim()))
+                .some(n => idsRevision.includes(n))
+            );
+          }
+          if (reservasRevision.length > 0 && !conDecision && !conCorreccion) {
+            console.warn(`[updateTarea] Bloqueado cierre de Revisión #${tareaId} sin decisiones (reservas ${idsRevision.join(',')})`);
+            res.status(409).json({
+              success: false,
+              error: 'Esta Revisión de artes no se puede marcar como atendida: ningún arte fue aprobado, rechazado ni dejado pendiente. Atiéndela desde "Atender Arte" en el Gestor de Artes.',
+            });
+            return;
+          }
+        }
+      }
 
       const updateData: Record<string, unknown> = {};
       if (titulo !== undefined) updateData.titulo = titulo;
