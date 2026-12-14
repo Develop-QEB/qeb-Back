@@ -31,6 +31,9 @@ export const CATEGORIAS_NOTIFICACION: CatalogoItem[] = [
   { clave: 'comentario', label: 'Comentarios en bitácora' },
   { clave: 'recordatorio', label: 'Recordatorios' },
   { clave: 'conflicto_ocupacion', label: 'Conflictos de ocupación' },
+  // Jos 2026-11-24 (Asana #1220488881277680): chat DG/DCM ↔ asesor de una
+  // autorización. El correo es un resumen (9:00 y 16:00), no uno por mensaje.
+  { clave: 'autorizacion_chat', label: 'Chat de autorización DG/DCM' },
   // 'general' es el comodín (ediciones y demás avisos varios).
   { clave: 'general', label: 'Ediciones' },
 ];

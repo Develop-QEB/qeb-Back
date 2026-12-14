@@ -5,6 +5,7 @@ import prisma from './utils/prisma';
 import { initializeSocket } from './config/socket';
 import { withBi, attachBiRealtime } from './bi';
 import { enviarResumenAutorizacionesPendientes, depurarTareasAutorizacionResueltas } from './services/autorizacion.service';
+import { enviarResumenChatAutorizaciones } from './services/autorizacionChatDigest.service';
 import { detectarYLimpiarZombis } from './services/zombi-monitor.service';
 import { enviarRecordatoriosPendientes, enviarRecordatoriosActividadComercial } from './services/recordatorios.service';
 import { finalizarCampanasPorIniciarVencidas } from './services/campania-status.service';
@@ -111,6 +112,12 @@ async function main() {
       // Programar resumen diario de autorizaciones pendientes a directores (9am y 4pm CDMX)
       programarDiario(9, 'ResumenAutorizaciones 09:00', enviarResumenAutorizacionesPendientes);
       programarDiario(16, 'ResumenAutorizaciones 16:00', enviarResumenAutorizacionesPendientes);
+
+      // Fase 2 del chat de autorizaciones DG/DCM (Jos 2026-11-24, Asana
+      // #1220488881277680): resumen de mensajes sin leer para asesores y
+      // directores, dos veces al día (no un correo por mensaje).
+      programarDiario(9, 'ResumenChatAutorizaciones 09:00', enviarResumenChatAutorizaciones);
+      programarDiario(16, 'ResumenChatAutorizaciones 16:00', enviarResumenChatAutorizaciones);
 
       // Detectar y limpiar reservas zombi cada día (3am CDMX, hora valle).
       // Soft-deletea las que NO tienen APS y loguea las que SÍ para revisión manual

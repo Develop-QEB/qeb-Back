@@ -12,7 +12,7 @@
 import { Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { AuthRequest } from '../types';
-import { getIO, SOCKET_EVENTS } from '../config/socket';
+import { getIO, SOCKET_EVENTS, emitToAll } from '../config/socket';
 
 const prisma = new PrismaClient();
 
@@ -81,6 +81,51 @@ async function chatEstaCongelado(idquote: string): Promise<boolean> {
   });
   if (caras.length === 0) return false;
   return caras.every(c => c.autorizacion_dg !== 'pendiente' && c.autorizacion_dcm !== 'pendiente');
+}
+
+const TIPOS_TAREA_AUTORIZACION = ['Autorización DG', 'Autorización DCM'];
+
+// Fase 2 (Jos 2026-11-24): directores "involucrados" en una autorización =
+// los asignados en sus tareas de Autorización DG/DCM + los que ya escribieron
+// en el chat. Son a quienes se avisa cuando el asesor responde.
+async function directoresInvolucrados(idquote: string, asesorId: number | null): Promise<number[]> {
+  const [tareasAut, autores] = await Promise.all([
+    prisma.tareas.findMany({
+      where: { id_propuesta: idquote, tipo: { in: TIPOS_TAREA_AUTORIZACION } },
+      select: { id_asignado: true },
+    }),
+    prisma.autorizacion_chat.findMany({
+      where: { idquote, es_sistema: false },
+      distinct: ['usuario_id'],
+      select: { usuario_id: true },
+    }),
+  ]);
+  const ids = new Set<number>();
+  for (const t of tareasAut) {
+    String(t.id_asignado || '')
+      .split(',')
+      .map(s => parseInt(s.trim()))
+      .filter(n => Number.isFinite(n) && n > 0)
+      .forEach(n => ids.add(n));
+  }
+  for (const a of autores) ids.add(a.usuario_id);
+  if (asesorId != null) ids.delete(asesorId);
+  return Array.from(ids);
+}
+
+// Tarea de Autorización DG/DCM de un director para un idquote: es la que abre
+// su modal de autorización (donde vive el chat). Se usa para que el popup y el
+// correo lleven directo a esa tarea.
+async function tareaAutorizacionDeDirector(idquote: string, directorId: number): Promise<number | null> {
+  const tareas = await prisma.tareas.findMany({
+    where: { id_propuesta: idquote, tipo: { in: TIPOS_TAREA_AUTORIZACION } },
+    select: { id: true, id_asignado: true },
+    orderBy: { id: 'desc' },
+  });
+  const propia = tareas.find(t =>
+    String(t.id_asignado || '').split(',').map(s => s.trim()).includes(String(directorId))
+  );
+  return propia?.id ?? tareas[0]?.id ?? null;
 }
 
 // ─── Endpoints ────────────────────────────────────────────────────────────
@@ -166,6 +211,13 @@ export const createAutorizacionChatMessage = async (req: AuthRequest, res: Respo
       const io = getIO();
       io.to(`autorizacion-chat-${idquote}`).emit(SOCKET_EVENTS.AUTORIZACION_CHAT_NUEVO, nuevoMensaje);
 
+      // Texto corto del mensaje para el popup (Fase 2).
+      const textoMsg = (mensaje || '').trim();
+      const resumenMsg = textoMsg
+        ? (textoMsg.length > 120 ? `${textoMsg.slice(0, 120)}…` : textoMsg)
+        : (archivo_nombre ? `Adjuntó: ${archivo_nombre}` : 'Nuevo archivo adjunto');
+      const nowMx = () => new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+
       // Si el que escribió es DG/DCM, avisar al asesor (y crear la tarea de
       // bandeja si aún no existe para que le suene la campanita). Si escribió
       // el asesor, avisar a los directores que ya estén involucrados.
@@ -175,18 +227,18 @@ export const createAutorizacionChatMessage = async (req: AuthRequest, res: Respo
         // Crear tarea "Autorización DG - Chat" al asesor en su primer mensaje
         // del director — mismo patrón que tickets: la tarea nace cuando hay
         // algo que leer (feedback Akary 2026-11-30).
-        const yaExiste = await prisma.tareas.findFirst({
+        let tareaChat = await prisma.tareas.findFirst({
           where: {
             tipo: 'Autorización DG - Chat',
             id_propuesta: idquote,
           },
           select: { id: true },
         });
-        if (!yaExiste) {
-          const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+        if (!tareaChat) {
+          const now = nowMx();
           const fechaFin = new Date(now);
           fechaFin.setDate(fechaFin.getDate() + 3);
-          await prisma.tareas.create({
+          tareaChat = await prisma.tareas.create({
             data: {
               tipo: 'Autorización DG - Chat',
               titulo: `Mensaje del director en la autorización #${idquote}`,
@@ -202,6 +254,77 @@ export const createAutorizacionChatMessage = async (req: AuthRequest, res: Respo
               fecha_inicio: now,
               fecha_fin: fechaFin,
             },
+            select: { id: true },
+          });
+        }
+
+        // Fase 2 (Jos 2026-11-24): popup al asesor. `destinatarios` hace que
+        // solo su sesión lo muestre; la categoría 'autorizacion_chat' salta las
+        // preferencias opt-in de popup (como los avisos operativos).
+        emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
+          clase: 'notificacion',
+          categoria: 'autorizacion_chat',
+          tipo: 'Autorización DG - Chat',
+          titulo: `Mensaje del director en la autorización #${idquote}`,
+          descripcion: `${userName}: ${resumenMsg}`,
+          tarea_id: tareaChat?.id,
+          idquote,
+          destinatarios: [sol.asesorId],
+        });
+      } else if (perm.esAsesor && !(perm.esDG || perm.esDCM)) {
+        // Fase 2 (Jos 2026-11-24): el asesor respondió → avisar a los
+        // directores involucrados: socket (indicador de no leídos), UNA
+        // notificación pendiente en la campanita por director+autorización
+        // mientras no la lea (no una fila por cada mensaje) y popup que lleva
+        // a su tarea de Autorización (donde vive el chat).
+        const directores = await directoresInvolucrados(idquote, userId);
+        for (const directorId of directores) {
+          io.to(`user-notifications-${directorId}`).emit(SOCKET_EVENTS.AUTORIZACION_CHAT_NUEVO, { idquote });
+
+          const yaPendiente = await prisma.tareas.findFirst({
+            where: {
+              tipo: 'Notificación',
+              categoria: 'autorizacion_chat',
+              id_propuesta: idquote,
+              id_responsable: directorId,
+              estatus: 'Pendiente',
+            },
+            select: { id: true },
+          });
+          if (!yaPendiente) {
+            const now = nowMx();
+            const fechaFin = new Date(now);
+            fechaFin.setDate(fechaFin.getDate() + 3);
+            await prisma.tareas.create({
+              data: {
+                tipo: 'Notificación',
+                categoria: 'autorizacion_chat',
+                titulo: `Respuesta del asesor en la autorización #${idquote}`,
+                descripcion: `${userName} respondió en el chat de la autorización #${idquote}. Abre tu tarea de autorización para contestar.`,
+                estatus: 'Pendiente',
+                id_responsable: directorId,
+                responsable: '',
+                id_solicitud: sol?.solicitudId ? String(sol.solicitudId) : '',
+                id_propuesta: idquote,
+                id_asignado: String(userId),
+                asignado: userName,
+                contenido: JSON.stringify({ origen: 'autorizacion_chat', idquote, solicitudId: sol?.solicitudId ?? null }),
+                fecha_inicio: now,
+                fecha_fin: fechaFin,
+              },
+            });
+          }
+
+          const tareaDirector = await tareaAutorizacionDeDirector(idquote, directorId);
+          emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, {
+            clase: 'notificacion',
+            categoria: 'autorizacion_chat',
+            tipo: 'Autorización DG',
+            titulo: `Respuesta del asesor en la autorización #${idquote}`,
+            descripcion: `${userName}: ${resumenMsg}`,
+            tarea_id: tareaDirector ?? undefined,
+            idquote,
+            destinatarios: [directorId],
           });
         }
       }
@@ -245,18 +368,33 @@ export const getAutorizacionChatUnreadCount = async (req: AuthRequest, res: Resp
     if (!userId) return res.status(401).json({ success: false, error: 'No autenticado' });
 
     // El asesor ve el conteo de autorizaciones donde él es dueño de la
-    // solicitud. Para directores (DG/DCM) el conteo lo cubrimos en Fase 2.
-    const solicitudes = await prisma.solicitud.findMany({
-      where: { usuario_id: userId },
-      select: { id: true },
-    });
-    const solicitudIds = solicitudes.map(s => s.id);
-    if (solicitudIds.length === 0) return res.json({ success: true, data: { total: 0, porIdquote: {} } });
-    const autorizaciones = await prisma.propuesta.findMany({
-      where: { solicitud_id: { in: solicitudIds } },
-      select: { id: true },
-    });
-    const idquotes = autorizaciones.map(p => String(p.id));
+    // solicitud. Fase 2 (Jos 2026-11-24): los directores (DG/DCM) ven el de
+    // TODOS los chats con actividad reciente (90 días) — cualquier director
+    // puede entrar a cualquier autorización.
+    const usuario = await prisma.usuario.findUnique({ where: { id: userId }, select: { puesto: true } });
+    const { dg, dcm } = esDirectorPorPuesto(usuario?.puesto ?? null);
+    let idquotes: string[];
+    if (dg || dcm) {
+      const desde = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      const recientes = await prisma.autorizacion_chat.findMany({
+        where: { created_at: { gte: desde } },
+        distinct: ['idquote'],
+        select: { idquote: true },
+      });
+      idquotes = recientes.map(r => r.idquote);
+    } else {
+      const solicitudes = await prisma.solicitud.findMany({
+        where: { usuario_id: userId },
+        select: { id: true },
+      });
+      const solicitudIds = solicitudes.map(s => s.id);
+      if (solicitudIds.length === 0) return res.json({ success: true, data: { total: 0, porIdquote: {} } });
+      const autorizaciones = await prisma.propuesta.findMany({
+        where: { solicitud_id: { in: solicitudIds } },
+        select: { id: true },
+      });
+      idquotes = autorizaciones.map(p => String(p.id));
+    }
     if (idquotes.length === 0) return res.json({ success: true, data: { total: 0, porIdquote: {} } });
 
     const [mensajes, vistas] = await Promise.all([
