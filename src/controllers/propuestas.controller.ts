@@ -11,7 +11,7 @@ import {
   conservarAprobacionSiIncrementa,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena, esCaraUdc, moverReservasCaraUdcPorPeriodo } from '../services/circuitos.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, validarFechaEnPeriodoCara, resolverCalendarioReserva, anclarPeriodoCatorcena, esCaraUdc, moverReservasCaraUdcPorPeriodo, autoReservarUdcSiAplica } from '../services/circuitos.service';
 import { getEspaciosBloqueados, createReservaConLock, venderReservasPropuestaConGuardian, VentaConflictoError, DesplazadaInfo, notificarReservasDesplazadas, esInventarioNoUtilizable, sqlInventarioNoUtilizableEnRango, inventarioNoUtilizableEnRango, bloquearCircuitoPropuesta, desbloquearCircuitoPropuesta } from '../services/inventario-bloqueo.service';
 import { evaluarCompletadoSeguro, evaluarCompletadoPorReservasSeguro } from '../services/circuito-completado.service';
 import { registrarPaseVentasSeguro } from '../services/pase-ventas.service';
@@ -5665,6 +5665,28 @@ export class PropuestasController {
         },
       });
 
+      // [UDC] Auto-reserva de pantallas al AGREGAR un circuito desde propuesta, igual
+      // que al atender la solicitud (autoReservarUdcSiAplica). Best-effort: si
+      // falla, el circuito queda creado y se reserva a mano.
+      let udcReservadas = 0;
+      try {
+        if (await esCaraUdc(prisma, newCara.id)) {
+          const cotiUdc = await prisma.cotizacion.findFirst({ where: { id_propuesta: parseInt(id) }, select: { tipo_periodo: true } });
+          const propUdc = await prisma.propuesta.findUnique({ where: { id: parseInt(id) }, select: { cliente_id: true } });
+          const r = await prisma.$transaction((tx) => autoReservarUdcSiAplica(tx, {
+            solicitudCaraId: newCara.id,
+            itemCode: newCara.articulo || '',
+            clienteId: propUdc?.cliente_id || 0,
+            fechaInicio: newCara.inicio_periodo || new Date(),
+            fechaFin: newCara.fin_periodo || new Date(),
+            esMensual: cotiUdc?.tipo_periodo === 'mensual',
+          }));
+          udcReservadas = r?.reservadas || 0;
+        }
+      } catch (e: any) {
+        console.error('[udc auto-reserva propuesta] cara', newCara.id, e?.message || e);
+      }
+
       // [APAGADO TEMPORAL 2026-05-07] Auto-reserva circuito digital al crear
       // cara — el equipo pidió tenerla deshabilitada por un rato.
       /*
@@ -5769,6 +5791,7 @@ export class PropuestasController {
         success: true,
         data: newCara,
         message: mensaje,
+        udc_reservadas: udcReservadas,
         autorizacion: {
           tienePendientes: autorizacion.tienePendientes,
           pendientesDg: autorizacion.pendientesDg.length,
