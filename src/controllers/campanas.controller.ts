@@ -9416,9 +9416,13 @@ export class CampanasController {
           WHERE ba.campania_id = ?
           GROUP BY ba.archivo
           UNION ALL
-          -- Jos 2026-10-12: pruebas de color APROBADAS de la campaña como
-          -- fuente adicional de artes en la biblioteca. Flag origen_prueba_color
-          -- es un marcador ADICIONAL (no reemplaza estatus del flujo).
+          -- Jos 2026-10-12: pruebas APROBADAS de la campaña como fuente
+          -- adicional de artes en la biblioteca. Flag origen_prueba_color es
+          -- un marcador ADICIONAL (no reemplaza estatus del flujo).
+          -- Jos 2026-12-14 (validando release): SOLO Revision Anticipada entra
+          -- a la biblioteca. Los artes aprobados de Prueba de Color NO, en
+          -- ningun estatus: la prueba de color valida color, no es el arte
+          -- final de la campaña.
           -- Incluimos tanto el archivo subido como el enlace_externo si existe.
           SELECT
             COALESCE(NULLIF(pc.archivo, ''), pc.enlace_externo) COLLATE utf8mb4_unicode_ci as url,
@@ -9445,13 +9449,12 @@ export class CampanasController {
             -- Jos 2026-11-13: en Revision Anticipada el arte debe aparecer en
             -- la biblioteca desde que se aprueba la Revision (estatus
             -- 'arte_aprobado'), sin esperar a que se finalice el Seguimiento
-            -- (estatus 'aprobada'). En Prueba de Color seguimos requiriendo
-            -- 'aprobada' porque el flujo PC llega a biblioteca al cerrar
-            -- Recepcion, no al aprobar la Revision.
-            AND (
-              pc.estatus = 'aprobada'
-              OR (pc.tipo = 'revision_anticipada' AND pc.estatus = 'arte_aprobado')
-            )
+            -- (estatus 'aprobada').
+            -- Jos 2026-12-14: Prueba de Color ya no entra (antes entraba al
+            -- llegar a 'aprobada' al cerrar Recepcion y en el gestor se
+            -- mezclaban con los de Revision Anticipada).
+            AND pc.tipo = 'revision_anticipada'
+            AND pc.estatus IN ('arte_aprobado', 'aprobada')
             AND pc.deleted_at IS NULL
             AND (NULLIF(pc.archivo, '') IS NOT NULL OR pc.enlace_externo IS NOT NULL)
           GROUP BY COALESCE(NULLIF(pc.archivo, ''), pc.enlace_externo), pc.version, pc.nombre_arte, pc.tipo
