@@ -281,6 +281,8 @@ export interface AutoReservarUdcParams {
   fechaInicio: Date | string;
   fechaFin: Date | string;
   esMensual: boolean;
+  /** Campañas: reservas firmes ('Vendido' / 'Vendido bonificado') en vez del hold de propuesta. */
+  estatusFirme?: boolean;
 }
 
 /**
@@ -336,7 +338,9 @@ export async function autoReservarUdcSiAplica(
   // Estatus = espejo del manual: BF/CF/CT → 'Bonificado', el resto → 'Reservado'.
   const art = (params.itemCode || '').toUpperCase();
   const esBonificado = art.startsWith('BF') || art.startsWith('CF') || art.startsWith('CT');
-  const estatus = esBonificado ? 'Bonificado' : 'Reservado';
+  const estatus = params.estatusFirme
+    ? (esBonificado ? 'Vendido bonificado' : 'Vendido')
+    : (esBonificado ? 'Bonificado' : 'Reservado');
 
   const now = new Date();
   let reservadas = 0;
