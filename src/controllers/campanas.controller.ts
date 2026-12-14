@@ -23,7 +23,7 @@ import {
   TIPO_AUTORIZACION_CAMBIO_PERIODO,
   getSapDatabaseDePropuesta
 } from '../services/autorizacion.service';
-import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena, esCaraUdc, moverReservasCaraUdcPorPeriodo } from '../services/circuitos.service';
+import { autoReservarCircuito, redistribuirReservasCircuito, liberarReservasCircuitoPorEdicion, resolverCalendarioReserva, anclarPeriodoCatorcena, esCaraUdc, moverReservasCaraUdcPorPeriodo, autoReservarUdcSiAplica } from '../services/circuitos.service';
 import { aplicarHookRecepcion, aplicarHookInstalacion, registrarMovimiento } from '../services/almacenArtes.service';
 import { normalizaHoraHHMM } from '../utils/dateHelper';
 import { getEspaciosBloqueados, createReservaConLock, desplazarTentativasEnEspacios, notificarReservasDesplazadas, ESTATUS_FIRME, ESTATUS_TENTATIVO, ESTATUS_INVENTARIO_NO_UTILIZABLE_SQL, esInventarioNoUtilizable } from '../services/inventario-bloqueo.service';
@@ -13046,6 +13046,29 @@ export class CampanasController {
         data: createData,
       });
 
+      // [UDC] Auto-reserva de pantallas al AGREGAR un circuito desde campaña, igual
+      // que al atender la solicitud (autoReservarUdcSiAplica). Best-effort: si
+      // falla, el circuito queda creado y se reserva a mano.
+      let udcReservadas = 0;
+      try {
+        if (await esCaraUdc(prisma, cara.id)) {
+          const cotiUdc = await prisma.cotizacion.findFirst({ where: { id_propuesta: cotizacion.id_propuesta }, select: { tipo_periodo: true } });
+          const propUdc = await prisma.propuesta.findUnique({ where: { id: cotizacion.id_propuesta }, select: { cliente_id: true } });
+          const r = await prisma.$transaction((tx) => autoReservarUdcSiAplica(tx, {
+            solicitudCaraId: cara.id,
+            itemCode: cara.articulo || '',
+            clienteId: propUdc?.cliente_id || 0,
+            fechaInicio: cara.inicio_periodo || new Date(),
+            fechaFin: cara.fin_periodo || new Date(),
+            esMensual: cotiUdc?.tipo_periodo === 'mensual',
+            estatusFirme: true,
+          }));
+          udcReservadas = r?.reservadas || 0;
+        }
+      } catch (e: any) {
+        console.error('[udc auto-reserva campaña] cara', cara.id, e?.message || e);
+      }
+
       // [APAGADO TEMPORAL 2026-05-07] Auto-reserva circuito digital al crear
       // cara en campañas — el equipo pidió tenerla deshabilitada por un rato.
       /*
@@ -13125,6 +13148,7 @@ export class CampanasController {
         success: true,
         data: cara,
         message: mensaje,
+        udc_reservadas: udcReservadas,
       });
     } catch (error) {
       console.error('Error en createCara:', error);
