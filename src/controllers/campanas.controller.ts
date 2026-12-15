@@ -31,6 +31,7 @@ import { logHistorial } from '../utils/historial';
 import { catorcenaLabel } from '../utils/catorcena';
 import { cache, CACHE_KEYS, CACHE_TTL } from '../utils/cache';
 import { recalcularPresupuestoSolicitud, recalcularPresupuestoMultiple } from '../services/solicitud-presupuesto.service';
+import { onFinalizarTareaSeguimiento } from '../services/pruebasColor.service';
 
 // Select seguro para campania - excluye posted_aps que puede no existir en producción
 const CAMPANIA_SAFE_SELECT = {
@@ -6764,9 +6765,11 @@ export class CampanasController {
       fechaFinFinal.setDate(fechaFinFinal.getDate() + 7);
       let estatusFinal = 'Pendiente';
 
-      // Para Revision de artes, Impresión, Re-impresión y Programación, estatus siempre es Activo.
-      // Acepta 'Revisión de artes' (con tilde, como manda el front) y 'Revision de artes'.
-      if (tipo === 'Revision de artes' || tipo === 'Revisión de artes' || tipo === 'Impresión' || tipo === 'Re-impresión' || tipo === 'Programación') {
+      // Jos 2026-11-30: Revisión de artes del Gestor ahora nace 'Pendiente'
+      // (como en PC/RA) para unificar los 3 flujos. Impresión/Re-impresión/
+      // Programación siguen naciendo 'Activo' porque son flujos "ya en curso",
+      // no "por atender".
+      if (tipo === 'Impresión' || tipo === 'Re-impresión' || tipo === 'Programación') {
         estatusFinal = 'Activo';
       }
 
@@ -7038,6 +7041,84 @@ export class CampanasController {
             ...reservaIdArray
           );
         }
+      }
+
+      // Jos 2026-12-01 (Asana #1219988146956092): Cliente Imprime brinca la
+      // Revisión de artes — el cliente ya aprobó el arte implícitamente al
+      // mandarlo a imprimir por su cuenta. Para que esas reservas NO sigan
+      // apareciendo en el tab "Sin revisar" del Gestor de Artes, el back
+      // marca arte_aprobado='Aprobado' transaccionalmente con la creación
+      // de la tarea de Recepción. El flag llega en evidencia.origen porque
+      // es el único canal que sobrevive al refactor del payload.
+      // Antes se intentaba desde el front post-mutation (frágil: fallos de
+      // red o cierres de pestaña dejaban reservas huérfanas en Pendiente).
+      try {
+        let esClienteImprime = false;
+        if (tipo === 'Recepción' && evidenciaData) {
+          try {
+            const evObj = JSON.parse(evidenciaData);
+            if (evObj?.origen === 'cliente_imprime') esClienteImprime = true;
+          } catch {}
+        }
+
+        if (esClienteImprime && ids_reservas) {
+          const reservaIdArr = ids_reservas
+            .split(',')
+            .map((s: string) => parseInt(s.trim()))
+            .filter((n: number) => !isNaN(n));
+          if (reservaIdArr.length > 0) {
+            const placeholders = reservaIdArr.map(() => '?').join(',');
+
+            // 1) Marcar reservas directas en Pendiente/NULL como Aprobado.
+            await prisma.$executeRawUnsafe(
+              `UPDATE reservas
+               SET arte_aprobado = 'Aprobado'
+               WHERE id IN (${placeholders})
+                 AND (arte_aprobado IS NULL OR arte_aprobado = '' OR arte_aprobado = 'Pendiente')`,
+              ...reservaIdArr
+            );
+
+            // 2) Propagar al grupo_completo_id (mismo criterio que updateArteStatus).
+            const grupos = await prisma.$queryRawUnsafe<{ grupo_completo_id: number }[]>(
+              `SELECT DISTINCT grupo_completo_id
+               FROM reservas
+               WHERE id IN (${placeholders}) AND grupo_completo_id IS NOT NULL`,
+              ...reservaIdArr
+            );
+            const grupoIds = grupos.map(g => g.grupo_completo_id);
+            if (grupoIds.length > 0) {
+              const grupoPlaceholders = grupoIds.map(() => '?').join(',');
+              await prisma.$executeRawUnsafe(
+                `UPDATE reservas
+                 SET arte_aprobado = 'Aprobado'
+                 WHERE grupo_completo_id IN (${grupoPlaceholders})
+                   AND (arte_aprobado IS NULL OR arte_aprobado = '' OR arte_aprobado = 'Pendiente')`,
+                ...grupoIds
+              );
+            }
+
+            // 3) Historial de la aprobación automática.
+            if (propuestaId) {
+              try {
+                await prisma.historial.create({
+                  data: {
+                    tipo: 'Arte',
+                    ref_id: parseInt(propuestaId),
+                    accion: 'Aprobación',
+                    fecha_hora: new Date(),
+                    detalles: `Aprobación automática (origen Cliente Imprime) desde tarea #${tarea.id} para ${reservaIdArr.length} reserva(s)`,
+                  },
+                });
+              } catch (histErr) {
+                console.warn('createTarea[Cliente Imprime]: no se pudo registrar historial:', histErr);
+              }
+            }
+
+            console.log(`createTarea[Cliente Imprime]: arte_aprobado='Aprobado' marcado para ${reservaIdArr.length} reserva(s) + ${grupoIds.length} grupo(s) de tarea #${tarea.id}`);
+          }
+        }
+      } catch (ciErr) {
+        console.error('createTarea[Cliente Imprime]: error en side-effect de aprobación automática:', ciErr);
       }
 
       // Enviar respuesta inmediatamente
@@ -7489,6 +7570,32 @@ export class CampanasController {
         where: { id: parseInt(tareaId) },
         data: updateData,
       });
+
+      // Hook Prueba de Color: si la tarea es 'Seguimiento Prueba de color' y
+      // acaba de pasar a estado terminal, la prueba asociada pasa a aprobada.
+      // Feedback Jos 2026-09-25.
+      // Jos 2026-11-30: terminal unificado 'Atendido' en los 3 flujos de
+      // revisión de artes (Gestor + PC + RA). Dejamos 'Finalizada' por
+      // retrocompat: tareas viejas que todavía existen con ese valor deben
+      // seguir triggereando el hook si el front las re-marca.
+      if (
+        (estatus === 'Atendido' || estatus === 'Finalizada') &&
+        tarea.tipo === 'Seguimiento Prueba de color' &&
+        userId
+      ) {
+        try {
+          const pruebaAprobadaId = await onFinalizarTareaSeguimiento(
+            { id: tarea.id, tipo: tarea.tipo, contenido: tarea.contenido },
+            userId,
+            userName,
+          );
+          if (pruebaAprobadaId) {
+            console.log(`[updateTarea] Prueba de color #${pruebaAprobadaId} marcada aprobada por finalizar tarea seguimiento #${tarea.id}`);
+          }
+        } catch (e) {
+          console.error('[updateTarea] onFinalizarTareaSeguimiento falló:', e);
+        }
+      }
 
       // Notificar cambios de asignado en tareas de Diseño (Revisión/Corrección):
       // al nuevo asignado le llega una notificación de "te asignaron", al anterior
@@ -9190,7 +9297,11 @@ export class CampanasController {
           MAX(estatus_operaciones) as estatus_operaciones,
           MAX(nombre_generico) as nombre_generico,
           MAX(estatus) as estatus,
-          MAX(tiene_instalado) as tiene_instalado
+          MAX(tiene_instalado) as tiene_instalado,
+          MAX(origen_prueba_color) as origen_prueba_color,
+          MAX(prueba_color_version) as prueba_color_version,
+          MAX(prueba_color_enlace_externo) as prueba_color_enlace_externo,
+          MAX(prueba_color_tipo) as prueba_color_tipo
         FROM (
           SELECT
             r.archivo COLLATE utf8mb4_unicode_ci as url,
@@ -9205,7 +9316,11 @@ export class CampanasController {
               WHEN r.instalado = 1 THEN 1
               WHEN tr.tipo = 'Instalación' AND tr.estatus IN ('Atendido','Completado') THEN 1
               ELSE 0
-            END) as tiene_instalado
+            END) as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM reservas r
           JOIN solicitudCaras sc ON r.solicitudCaras_id = sc.id
           JOIN cotizacion ct ON sc.idquote = CAST(ct.id_propuesta AS CHAR) COLLATE utf8mb4_unicode_ci
@@ -9232,7 +9347,11 @@ export class CampanasController {
               WHEN r2.instalado = 1 THEN 1
               WHEN tr2.tipo = 'Instalación' AND tr2.estatus IN ('Atendido','Completado') THEN 1
               ELSE 0
-            END) as tiene_instalado
+            END) as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM artes_tradicionales at2
           JOIN reservas r2 ON r2.id = at2.id_reserva
           JOIN solicitudCaras sc2 ON sc2.id = r2.solicitudCaras_id
@@ -9257,7 +9376,11 @@ export class CampanasController {
               WHEN r3.instalado = 1 THEN 1
               WHEN tr3.tipo = 'Instalación' AND tr3.estatus IN ('Atendido','Completado') THEN 1
               ELSE 0
-            END) as tiene_instalado
+            END) as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM imagenes_digitales imd
           JOIN reservas r3 ON r3.id = imd.id_reserva
           JOIN solicitudCaras sc3 ON sc3.id = r3.solicitudCaras_id
@@ -9284,16 +9407,77 @@ export class CampanasController {
             MAX(ba.estatus_operaciones) COLLATE utf8mb4_unicode_ci as estatus_operaciones,
             MAX(ba.nombre_generico) COLLATE utf8mb4_unicode_ci as nombre_generico,
             CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as estatus,
-            0 as tiene_instalado
+            0 as tiene_instalado,
+            0 as origen_prueba_color,
+            CAST(NULL AS SIGNED) as prueba_color_version,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
           FROM biblioteca_artes ba
           WHERE ba.campania_id = ?
           GROUP BY ba.archivo
+          UNION ALL
+          -- Jos 2026-10-12: pruebas APROBADAS de la campaña como fuente
+          -- adicional de artes en la biblioteca. Flag origen_prueba_color es
+          -- un marcador ADICIONAL (no reemplaza estatus del flujo).
+          -- Jos 2026-12-14 (validando release): SOLO Revision Anticipada entra
+          -- a la biblioteca. Los artes aprobados de Prueba de Color NO, en
+          -- ningun estatus: la prueba de color valida color, no es el arte
+          -- final de la campaña.
+          -- Incluimos tanto el archivo subido como el enlace_externo si existe.
+          SELECT
+            COALESCE(NULLIF(pc.archivo, ''), pc.enlace_externo) COLLATE utf8mb4_unicode_ci as url,
+            CONCAT('Prueba color v', pc.version, COALESCE(CONCAT(' - ', pc.nombre_arte), '')) COLLATE utf8mb4_unicode_ci as nombre,
+            0 as uso_count,
+            MAX(pc.nombre_arte) COLLATE utf8mb4_unicode_ci as nombre_arte,
+            MAX(pc.notas) COLLATE utf8mb4_unicode_ci as nota,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as estatus_operaciones,
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as nombre_generico,
+            -- Jos 2026-10-12: NO forzar estatus del flujo normal. Las esquinas
+            -- derecha/izquierda son para estatus_operaciones y arte_aprobado
+            -- reales. El origen prueba de color se pinta aparte en un badge
+            -- combinado 'PC vN · aprobada' en una esquina dedicada.
+            CAST(NULL AS CHAR) COLLATE utf8mb4_unicode_ci as estatus,
+            0 as tiene_instalado,
+            1 as origen_prueba_color,
+            MAX(pc.version) as prueba_color_version,
+            MAX(pc.enlace_externo) COLLATE utf8mb4_unicode_ci as prueba_color_enlace_externo,
+            -- Jos 2026-10-23: tipo del flujo origen (prueba_color | revision_anticipada).
+            -- COALESCE para registros viejos pre-migracion que podrian traer NULL.
+            MAX(COALESCE(pc.tipo, 'prueba_color')) COLLATE utf8mb4_unicode_ci as prueba_color_tipo
+          FROM pruebas_color pc
+          WHERE pc.campania_id = ?
+            -- Jos 2026-11-13: en Revision Anticipada el arte debe aparecer en
+            -- la biblioteca desde que se aprueba la Revision (estatus
+            -- 'arte_aprobado'), sin esperar a que se finalice el Seguimiento
+            -- (estatus 'aprobada').
+            -- Jos 2026-12-14: Prueba de Color ya no entra (antes entraba al
+            -- llegar a 'aprobada' al cerrar Recepcion y en el gestor se
+            -- mezclaban con los de Revision Anticipada).
+            AND pc.tipo = 'revision_anticipada'
+            AND pc.estatus IN ('arte_aprobado', 'aprobada')
+            AND pc.deleted_at IS NULL
+            AND (NULLIF(pc.archivo, '') IS NOT NULL OR pc.enlace_externo IS NOT NULL)
+          GROUP BY COALESCE(NULLIF(pc.archivo, ''), pc.enlace_externo), pc.version, pc.nombre_arte, pc.tipo
         ) combined
         GROUP BY url
         ORDER BY uso_count DESC
       `;
 
-      const artes = await prisma.$queryRawUnsafe<{ url: string; nombre: string; uso_count: bigint; nombre_arte: string | null; nota: string | null; estatus_operaciones: string | null; nombre_generico: string | null; estatus: string | null; tiene_instalado: number | bigint | null }[]>(query, parseInt(id), parseInt(id), parseInt(id), parseInt(id));
+      const artes = await prisma.$queryRawUnsafe<{
+        url: string;
+        nombre: string;
+        uso_count: bigint;
+        nombre_arte: string | null;
+        nota: string | null;
+        estatus_operaciones: string | null;
+        nombre_generico: string | null;
+        estatus: string | null;
+        tiene_instalado: number | bigint | null;
+        origen_prueba_color: number | bigint | null;
+        prueba_color_version: number | bigint | null;
+        prueba_color_enlace_externo: string | null;
+        prueba_color_tipo: string | null;
+      }[]>(query, parseInt(id), parseInt(id), parseInt(id), parseInt(id), parseInt(id));
 
       const result = artes.map((arte, index) => ({
         id: `arte-${index + 1}`,
@@ -9306,6 +9490,13 @@ export class CampanasController {
         nombre_generico: arte.nombre_generico || null,
         estatus: arte.estatus || null,
         tiene_instalado: Number(arte.tiene_instalado || 0) === 1,
+        // Jos 2026-10-12: etiqueta adicional 'Prueba de color aprobada'.
+        origen_prueba_color: Number(arte.origen_prueba_color || 0) === 1,
+        prueba_color_version: arte.prueba_color_version != null ? Number(arte.prueba_color_version) : null,
+        prueba_color_enlace_externo: arte.prueba_color_enlace_externo || null,
+        // Jos 2026-10-23: 'prueba_color' | 'revision_anticipada'. El front pinta
+        // el badge "PC vN" o "RA vN" segun este valor.
+        prueba_color_tipo: arte.prueba_color_tipo || null,
       }));
 
       res.json({
@@ -9319,6 +9510,68 @@ export class CampanasController {
         success: false,
         error: message,
       });
+    }
+  }
+
+  // Akary 2026-11-13: persiste un arte en biblioteca_artes DESDE que se sube
+  // (antes solo entraba al completar el wizard assignArteTradicional/Digital).
+  // Reporte Jos: si cargaba un arte y recargaba antes de asignar, se perdia
+  // porque addedArtes del front vive solo en state React. Idempotente via
+  // INSERT ... ON DUPLICATE KEY UPDATE (unique por campania_id+archivo).
+  async addToBibliotecaArtes(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const campaniaId = parseInt(id);
+      if (!Number.isFinite(campaniaId) || campaniaId <= 0) {
+        res.status(400).json({ success: false, error: 'id de campaña inválido' });
+        return;
+      }
+      const {
+        archivo,
+        tipo,
+        nombre_arte,
+        nota,
+        estatus_operaciones,
+        nombre_generico,
+      } = req.body as {
+        archivo?: string;
+        tipo?: string;
+        nombre_arte?: string | null;
+        nota?: string | null;
+        estatus_operaciones?: string | null;
+        nombre_generico?: string | null;
+      };
+      const archivoTrim = (archivo || '').trim();
+      if (!archivoTrim) {
+        res.status(400).json({ success: false, error: 'archivo (url) es requerido' });
+        return;
+      }
+      const tipoVal = tipo === 'digital' ? 'digital' : 'tradicional';
+      const userId = (req.user as any)?.id ?? null;
+      await prisma.$executeRawUnsafe(
+        `
+        INSERT INTO biblioteca_artes (campania_id, archivo, tipo, nombre_arte, nota, estatus_operaciones, nombre_generico, created_by_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          nombre_arte = COALESCE(VALUES(nombre_arte), nombre_arte),
+          nota = COALESCE(VALUES(nota), nota),
+          estatus_operaciones = COALESCE(VALUES(estatus_operaciones), estatus_operaciones),
+          nombre_generico = COALESCE(VALUES(nombre_generico), nombre_generico)
+        `,
+        campaniaId,
+        archivoTrim,
+        tipoVal,
+        nombre_arte || null,
+        nota || null,
+        estatus_operaciones || null,
+        nombre_generico || null,
+        userId,
+      );
+      res.json({ success: true, data: { archivo: archivoTrim, tipo: tipoVal } });
+    } catch (error) {
+      console.error('Error en addToBibliotecaArtes:', error);
+      const message = error instanceof Error ? error.message : 'Error al persistir arte en biblioteca';
+      res.status(500).json({ success: false, error: message });
     }
   }
 
@@ -9454,9 +9707,15 @@ export class CampanasController {
       let catorcenaFin = req.query.catorcenaFin ? parseInt(req.query.catorcenaFin as string) : undefined;
       let yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       let yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
+      // Jos 2026-11-30: cuando la Orden de Montaje se abre desde el Gestor de
+      // Artes de una campaña específica, se filtra por esa campaña. Si no viene
+      // el param, se comporta igual que antes (listado global).
+      const campaniaIdFiltro = req.query.campania_id ? parseInt(req.query.campania_id as string) : undefined;
 
-      // Si no se envían filtros de catorcena, usar la catorcena actual como default
-      if (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin) {
+      // Si no se envían filtros de catorcena, usar la catorcena actual como default.
+      // Si viene campania_id no forzamos catorcena — queremos TODOS los circuitos
+      // de esa campaña aunque caigan fuera de la catorcena actual.
+      if (!campaniaIdFiltro && (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin)) {
         const catActual = await prisma.catorcenas.findFirst({
           where: {
             fecha_inicio: { lte: new Date() },
@@ -9480,7 +9739,8 @@ export class CampanasController {
       const ocupacion = ((req.query.ocupacion as string) || 'vendido').toLowerCase();
 
       const cacheKey = CACHE_KEYS.ORDEN_MONTAJE_CAT(JSON.stringify({
-        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion
+        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion,
+        c: campaniaIdFiltro,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -9521,13 +9781,18 @@ export class CampanasController {
       // PASO 2: traer campañas + cotizacion + solicitud + solicitudCaras filtradas
       // por rango de fechas de sc (mismo criterio que la versión anterior) y
       // excluyendo inactiva/Rechazada. Sin JOIN a cliente ni a reservas todavía.
-      const dateScFilter = (inicioFiltro && finFiltro)
+      // Jos 2026-11-30: cuando se filtra por campania_id no aplicamos
+      // dateScFilter — queremos todos los circuitos de la campaña aunque
+      // caigan fuera de la catorcena actual.
+      const dateScFilter = (inicioFiltro && finFiltro && !campaniaIdFiltro)
         ? 'AND sc.inicio_periodo <= ? AND sc.fin_periodo >= ?'
         : '';
       const statusFilter = status ? 'AND cm.status = ?' : '';
+      const campaniaFilter = campaniaIdFiltro ? 'AND cm.id = ?' : '';
       const scParams: (string | number | Date)[] = [];
-      if (inicioFiltro && finFiltro) scParams.push(finFiltro, inicioFiltro);
+      if (inicioFiltro && finFiltro && !campaniaIdFiltro) scParams.push(finFiltro, inicioFiltro);
       if (status) scParams.push(status);
+      if (campaniaIdFiltro) scParams.push(campaniaIdFiltro);
 
       type ScRow = {
         sc_id: number;
@@ -9587,6 +9852,7 @@ export class CampanasController {
           AND (sc.caras > 0 OR sc.bonificacion > 0)
           ${dateScFilter}
           ${statusFilter}
+          ${campaniaFilter}
       `, ...scParams);
 
       if (scRows.length === 0) {
@@ -9963,9 +10229,13 @@ export class CampanasController {
       let catorcenaFin = req.query.catorcenaFin ? parseInt(req.query.catorcenaFin as string) : undefined;
       let yearInicio = req.query.yearInicio ? parseInt(req.query.yearInicio as string) : undefined;
       let yearFin = req.query.yearFin ? parseInt(req.query.yearFin as string) : undefined;
+      // Jos 2026-11-30: filtro opcional por campaña desde el Gestor de Artes.
+      const campaniaIdFiltro = req.query.campania_id ? parseInt(req.query.campania_id as string) : undefined;
 
-      // Si no se envían filtros de catorcena, usar la catorcena actual como default
-      if (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin) {
+      // Si no se envían filtros de catorcena, usar la catorcena actual como default.
+      // Si viene campania_id no forzamos catorcena — queremos todos los circuitos
+      // de esa campaña aunque caigan fuera de la catorcena actual.
+      if (!campaniaIdFiltro && (!catorcenaInicio || !catorcenaFin || !yearInicio || !yearFin)) {
         const catActual = await prisma.catorcenas.findFirst({
           where: {
             fecha_inicio: { lte: new Date() },
@@ -9986,7 +10256,8 @@ export class CampanasController {
 
       // Caché 2 min (SHORT) — el WebSocket invalida en cambios reales.
       const cacheKey = CACHE_KEYS.ORDEN_MONTAJE_INVIAN(JSON.stringify({
-        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion
+        u: req.user?.userId, status, catorcenaInicio, catorcenaFin, yearInicio, yearFin, ocupacion,
+        c: campaniaIdFiltro,
       }));
       const cached = cache.get<any>(cacheKey);
       if (cached) {
@@ -10026,10 +10297,14 @@ export class CampanasController {
       // Esto reduce el universo antes del query principal y evita que MySQL
       // arranque por `reservas` (~112K filas) que es lo que causa el timeout.
       const campStatusFilter = status ? 'AND cm.status = ?' : '';
-      const campDateFilter = (inicioFiltro && finFiltro) ? 'AND cm.fecha_inicio <= ? AND cm.fecha_fin >= ?' : '';
+      // Jos 2026-11-30: cuando se filtra por campania_id no aplicamos
+      // campDateFilter — queremos todos los circuitos de esa campaña.
+      const campDateFilter = (inicioFiltro && finFiltro && !campaniaIdFiltro) ? 'AND cm.fecha_inicio <= ? AND cm.fecha_fin >= ?' : '';
+      const campIdFilter = campaniaIdFiltro ? 'AND cm.id = ?' : '';
       const campParams: (string | number | Date)[] = [];
       if (status) campParams.push(status);
-      if (inicioFiltro && finFiltro) campParams.push(finFiltro, inicioFiltro);
+      if (inicioFiltro && finFiltro && !campaniaIdFiltro) campParams.push(finFiltro, inicioFiltro);
+      if (campaniaIdFiltro) campParams.push(campaniaIdFiltro);
 
       // Solo campañas cuya propuesta esté Aprobada — INVIAN VP/Digital es vista
       // de campaña activa, no de propuestas en revisión.
@@ -10038,7 +10313,7 @@ export class CampanasController {
         FROM campania cm
         INNER JOIN cotizacion ct ON ct.id = cm.cotizacion_id
         INNER JOIN propuesta pr ON pr.id = ct.id_propuesta AND pr.deleted_at IS NULL
-        WHERE pr.status = 'Aprobada' AND cm.status NOT IN ('inactiva', 'Rechazada') ${campStatusFilter} ${campDateFilter}
+        WHERE pr.status = 'Aprobada' AND cm.status NOT IN ('inactiva', 'Rechazada') ${campStatusFilter} ${campDateFilter} ${campIdFilter}
       `, ...campParams);
 
       if (campsRows.length === 0) {
