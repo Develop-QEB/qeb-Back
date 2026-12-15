@@ -2188,7 +2188,10 @@ export async function crearPruebaColorSolicitudCarpetas(
   for (const [i, c] of carpetas.entries()) {
     if (!c.nombre_articulo || !c.nombre_articulo.trim()) throw new Error(`carpetas[${i}].nombre_articulo requerido`);
     if (!Array.isArray(c.sc_ids) || c.sc_ids.length === 0) throw new Error(`carpetas[${i}].sc_ids debe incluir al menos un circuito`);
-    if (!Array.isArray(c.artes) || c.artes.length === 0) throw new Error(`carpetas[${i}].artes debe incluir al menos un arte`);
+    // Aylin/IMU 2026-12-15 (vía Jos): se permite mandar la solicitud solo con
+    // el enlace del cliente cuando aún no tienen los artes.
+    if (!Array.isArray(c.artes)) throw new Error(`carpetas[${i}].artes debe ser un arreglo`);
+    if (c.artes.length === 0 && !(c.enlace_cliente || '').trim()) throw new Error(`carpetas[${i}]: sube al menos un arte o indica el enlace del cliente`);
     for (const [j, a] of c.artes.entries()) {
       if (!a.archivo || !a.archivo.trim()) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
       if (!a.nombre_arte || !a.nombre_arte.trim()) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
@@ -2249,20 +2252,29 @@ export async function crearPruebaColorSolicitudCarpetas(
       const scRepresentativo = c.sc_ids[0];
       const pruebasIds: number[] = [];
       let v = 1;
-      for (const a of c.artes) {
+      // Aylin/IMU 2026-12-15 (vía Jos): carpeta sin artes = solo enlace del
+      // cliente. Se crea UNA prueba "enlace" (archivo vacío y enlace_externo =
+      // enlace cliente, como las pruebas legacy por link) para que revisión,
+      // aprobación y seguimiento sigan funcionando igual. Diseño revisa desde
+      // el link y al aprobar puede adjuntar el arte final.
+      const artesACrear: Array<{ archivo: string; archivo_data: string | null; nombre_arte: string; enlace_externo: string | null }> =
+        c.artes.length > 0
+          ? c.artes.map(a => ({ archivo: a.archivo.trim(), archivo_data: a.archivo_data || null, nombre_arte: a.nombre_arte.trim(), enlace_externo: null }))
+          : [{ archivo: '', archivo_data: null, nombre_arte: 'Enlace del cliente', enlace_externo: enlaceCliente || null }];
+      for (const a of artesACrear) {
         const prueba = await tx.pruebas_color.create({
           data: {
             propuesta_id: propuestaId,
             sc_id: scRepresentativo,
             campania_id: campaniaId,
             reserva_id: null,
-            archivo: a.archivo.trim(),
-            archivo_data: a.archivo_data || null,
+            archivo: a.archivo,
+            archivo_data: a.archivo_data,
             // Jos 2026-12-01: enlace_externo por arte queda deprecado — los
-            // enlaces viven ahora en la carpeta (cliente + interno). Dejamos
-            // en null para no confundir al front.
-            enlace_externo: null,
-            nombre_arte: a.nombre_arte.trim(),
+            // enlaces viven ahora en la carpeta (cliente + interno). Solo la
+            // prueba "enlace" de una carpeta sin artes lo trae (2026-12-15).
+            enlace_externo: a.enlace_externo,
+            nombre_arte: a.nombre_arte,
             notas: input.notas || null,
             estatus: 'revision_artes',
             tipo,
@@ -2476,6 +2488,7 @@ export async function listarCarpetasPorPropuesta(
   pruebas: Array<{
     id: number;
     archivo: string;
+    enlace_externo: string | null;
     nombre_arte: string | null;
     estatus: string;
     version: number;
@@ -2499,7 +2512,7 @@ export async function listarCarpetasPorPropuesta(
     prisma.pruebas_color.findMany({
       where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
       orderBy: { version: 'asc' },
-      select: { id: true, carpeta_id: true, archivo: true, nombre_arte: true, estatus: true, version: true },
+      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, estatus: true, version: true },
     }),
   ]);
 
@@ -2531,6 +2544,7 @@ export async function listarCarpetasPorPropuesta(
     pruebas: (pruebasPorCarpeta.get(c.id) || []).map(p => ({
       id: p.id,
       archivo: p.archivo,
+      enlace_externo: p.enlace_externo,
       nombre_arte: p.nombre_arte,
       estatus: p.estatus,
       version: p.version,
@@ -2605,7 +2619,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
   tarea_revision_id: number | null;
   estatus: string;
   sc_ids: number[];
-  pruebas: Array<{ id: number; archivo: string; nombre_arte: string | null; estatus: string; version: number }>;
+  pruebas: Array<{ id: number; archivo: string; enlace_externo: string | null; nombre_arte: string | null; estatus: string; version: number }>;
 }>> {
   const carpetas = await prisma.prueba_color_carpeta.findMany({
     where: { tarea_revision_id: tareaId, deleted_at: null },
@@ -2622,7 +2636,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
     prisma.pruebas_color.findMany({
       where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
       orderBy: { version: 'asc' },
-      select: { id: true, carpeta_id: true, archivo: true, nombre_arte: true, estatus: true, version: true },
+      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, estatus: true, version: true },
     }),
   ]);
 
@@ -2653,6 +2667,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
     pruebas: (pruebasPorCarpeta.get(c.id) || []).map(p => ({
       id: p.id,
       archivo: p.archivo,
+      enlace_externo: p.enlace_externo,
       nombre_arte: p.nombre_arte,
       estatus: p.estatus,
       version: p.version,

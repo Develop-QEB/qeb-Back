@@ -481,7 +481,9 @@ export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): P
         : [];
       if (scIds.length === 0) throw new Error(`carpetas[${i}].sc_ids requerido con al menos 1 circuito`);
       const artes = Array.isArray(c.artes) ? c.artes : [];
-      if (artes.length === 0) throw new Error(`carpetas[${i}].artes requerido con al menos 1 arte`);
+      const enlace = typeof c.enlace_cliente === 'string' ? c.enlace_cliente.trim() : '';
+      // Aylin/IMU 2026-12-15 (vía Jos): sin artes solo si viene el enlace del cliente.
+      if (artes.length === 0 && !enlace) throw new Error(`carpetas[${i}]: sube al menos un arte o indica el enlace del cliente`);
       const artesLimpios = artes.map((a, j) => {
         const archivo = typeof a.archivo === 'string' ? a.archivo.trim() : '';
         if (!archivo) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
@@ -489,7 +491,6 @@ export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): P
         if (!nombreArte) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
         return { archivo, archivo_data: a.archivo_data || null, nombre_arte: nombreArte };
       });
-      const enlace = typeof c.enlace_cliente === 'string' ? c.enlace_cliente.trim() : '';
       return {
         nombre_articulo: nombre,
         sc_ids: scIds,
