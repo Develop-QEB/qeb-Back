@@ -1184,6 +1184,23 @@ async function notificarActualizacionEstatus(input: {
   // porque sugiere crear una prueba, no corregir el arte. Los estatus
   // informativos (no rechazo) siguen usando 'Prueba de Color'.
   const tipoTarea = esRechazo ? 'Corrección' : 'Prueba de Color';
+  // Jos 2026-12-15: si el arte pertenece a una carpeta (modelo de carpetas),
+  // la tarea lleva carpetaId/carpetaNombre/enlaceCliente/enlaceInterno
+  // (formato singular que ya entiende el front) para que la Corrección de
+  // UN arte muestre los enlaces del artículo igual que las tareas en lote.
+  let carpetaInfo: { carpetaId: number; carpetaNombre: string; enlaceCliente: string | null; enlaceInterno: string | null } | null = null;
+  try {
+    const fila = await prisma.pruebas_color.findUnique({ where: { id: prueba.id }, select: { carpeta_id: true } });
+    if (fila?.carpeta_id) {
+      const carp = await prisma.prueba_color_carpeta.findFirst({
+        where: { id: fila.carpeta_id, deleted_at: null },
+        select: { id: true, nombre_articulo: true, enlace_cliente: true, enlace_interno: true },
+      });
+      if (carp) carpetaInfo = { carpetaId: carp.id, carpetaNombre: carp.nombre_articulo, enlaceCliente: carp.enlace_cliente, enlaceInterno: carp.enlace_interno };
+    }
+  } catch (e) {
+    console.error('[pruebasColor.notificarActualizacionEstatus] carpeta de la prueba falló:', e);
+  }
   await prisma.tareas.create({
     data: {
       tipo: tipoTarea,
@@ -1207,6 +1224,7 @@ async function notificarActualizacionEstatus(input: {
         // Flags para el drawer de notificaciones (front)
         origen: esRechazo ? 'prueba_color_rechazo' : 'prueba_color_estatus',
         requiereNuevaVersion: esRechazo,
+        ...(carpetaInfo || {}),
         ...(motivoTrim ? { motivoRechazo: motivoTrim } : {}),
         // Adjuntos opcionales del rechazo (archivo/link). Si existen, el
         // drawer del creador los muestra junto al motivo.
