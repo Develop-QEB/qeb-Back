@@ -354,19 +354,18 @@ export async function reenviar(req: AuthRequest, res: Response): Promise<void> {
       res.status(400).json({ success: false, error: 'id de prueba invalido' });
       return;
     }
-    const { archivo, archivo_data, enlace_externo, nombre_arte, notas } = req.body as {
+    const { archivo, archivo_data, enlace_externo, nombre_arte, notas, nota_correccion } = req.body as {
       archivo?: string;
       archivo_data?: string;
       enlace_externo?: string;
       nombre_arte?: string;
       notas?: string;
+      nota_correccion?: string;
     };
     const archivoLimpio = typeof archivo === 'string' ? archivo.trim() : '';
     const enlaceLimpio = typeof enlace_externo === 'string' ? enlace_externo.trim() : '';
-    if (!archivoLimpio && !enlaceLimpio) {
-      res.status(400).json({ success: false, error: 'Debes subir un archivo o pegar un link del arte' });
-      return;
-    }
+    // Jos 2026-12-15: archivo/link ya no son obligatorios al reenviar; sin
+    // ellos el servicio conserva el arte actual y solo agrega la nota.
 
     const result = await reenviarPruebaRechazada({
       pruebaId,
@@ -375,6 +374,7 @@ export async function reenviar(req: AuthRequest, res: Response): Promise<void> {
       enlace_externo: enlaceLimpio || null,
       nombre_arte: nombre_arte != null ? String(nombre_arte).trim() : undefined,
       notas: notas != null ? String(notas) : undefined,
+      nota_correccion: nota_correccion != null ? String(nota_correccion) : null,
       userId,
       userNombre,
     });
@@ -407,6 +407,7 @@ export async function reenviarBatch(req: AuthRequest, res: Response): Promise<vo
         enlace_externo?: string;
         nombre_arte?: string;
         notas?: string;
+        nota_correccion?: string;
       }>;
     };
     if (!Array.isArray(pruebas) || pruebas.length === 0) {
@@ -420,6 +421,7 @@ export async function reenviarBatch(req: AuthRequest, res: Response): Promise<vo
       enlace_externo: typeof p.enlace_externo === 'string' ? p.enlace_externo.trim() : null,
       nombre_arte: p.nombre_arte != null ? String(p.nombre_arte).trim() : undefined,
       notas: p.notas != null ? String(p.notas) : undefined,
+      nota_correccion: p.nota_correccion != null ? String(p.nota_correccion) : null,
     }));
     const result = await reenviarPruebasBatch({ pruebas: sanitizadas, userId, userNombre });
     res.json({ success: true, data: result });
