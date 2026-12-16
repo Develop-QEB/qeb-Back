@@ -402,6 +402,16 @@ export async function crearPruebaColorBatch(input: {
 // y se crea una nueva tarea de Revisión para los mismos reviewers.
 // El historial del rechazo anterior queda intacto (ya quedó registrado
 // cuando se rechazó).
+// Jos 2026-12-15: agrega la nota de una corrección a las notas de la prueba
+// sin pisar las anteriores (quedan como historial; el revisor las ve en la
+// tarea de Revisión).
+function notasConCorreccion(notasBase: string | null | undefined, nota: string | null | undefined, autor: string): string | null {
+  const n = (nota || '').trim();
+  if (!n) return notasBase ?? null;
+  const fecha = new Date().toLocaleDateString('es-MX', { timeZone: 'America/Mexico_City' });
+  return [notasBase || '', `Corrección (${autor}, ${fecha}): ${n}`].filter(Boolean).join('\n\n');
+}
+
 export async function reenviarPruebaRechazada(input: {
   pruebaId: number;
   archivo: string;
@@ -409,13 +419,17 @@ export async function reenviarPruebaRechazada(input: {
   enlace_externo?: string | null;
   nombre_arte?: string | null;
   notas?: string | null;
+  // Jos 2026-12-15: nota de la corrección para Diseño. Se agrega a las notas
+  // de la prueba y a la descripción/contenido de la nueva tarea de Revisión.
+  nota_correccion?: string | null;
   userId: number;
   userNombre: string;
 }) {
-  const { pruebaId, archivo, archivo_data, enlace_externo, nombre_arte, notas, userId, userNombre } = input;
-  if ((!archivo || !archivo.trim()) && (!enlace_externo || !enlace_externo.trim())) {
-    throw new Error('Debes subir un archivo o pegar un link del arte');
-  }
+  const { pruebaId, archivo, archivo_data, enlace_externo, nombre_arte, notas, nota_correccion, userId, userNombre } = input;
+  // Jos 2026-12-15: ya no es obligatorio subir archivo o link. Si no viene
+  // nada, se reenvía el arte actual de la prueba (p.ej. link del cliente ya
+  // actualizado) y la nota le llega a Diseño.
+  const cambiaArte = !!((archivo && archivo.trim()) || (enlace_externo && enlace_externo.trim()));
 
   const prueba = await prisma.pruebas_color.findFirst({
     where: { id: pruebaId, deleted_at: null },
@@ -429,11 +443,11 @@ export async function reenviarPruebaRechazada(input: {
   const updated = await prisma.pruebas_color.update({
     where: { id: pruebaId },
     data: {
-      archivo: archivo || '',
-      archivo_data: archivo_data || null,
-      enlace_externo: enlace_externo || null,
+      archivo: cambiaArte ? (archivo || '') : prueba.archivo,
+      archivo_data: cambiaArte ? (archivo_data || null) : prueba.archivo_data,
+      enlace_externo: cambiaArte ? (enlace_externo || null) : prueba.enlace_externo,
       nombre_arte: nombre_arte || prueba.nombre_arte,
-      notas: notas != null ? notas : prueba.notas,
+      notas: notasConCorreccion(notas != null ? notas : prueba.notas, nota_correccion, userNombre),
       estatus: 'revision_artes',
     },
   });
@@ -451,8 +465,9 @@ export async function reenviarPruebaRechazada(input: {
       sc?.ciudad || null,
       userNombre,
       userId,
-      archivo,
+      updated.archivo,
       updated.nombre_arte,
+      { notaCorreccion: (nota_correccion || '').trim() || null },
     );
     // Jos 2026-11-27: enlazar al reenviar — pero SOLO si la prueba no ya
     // pertenecía a un batch (tarea_revision_id del lote original). Si sí
@@ -554,6 +569,8 @@ export async function reenviarPruebasBatch(input: {
     enlace_externo?: string | null;
     nombre_arte?: string | null;
     notas?: string | null;
+    // Jos 2026-12-15: nota de la corrección para Diseño (opcional, por arte).
+    nota_correccion?: string | null;
   }>;
   userId: number;
   userNombre: string;
@@ -564,9 +581,8 @@ export async function reenviarPruebasBatch(input: {
   // Validar y sobreescribir cada prueba en orden.
   const pruebasActualizadas: Array<any> = [];
   for (const it of items) {
-    if ((!it.archivo || !it.archivo.trim()) && (!it.enlace_externo || !it.enlace_externo.trim())) {
-      throw new Error(`Falta archivo o link en una de las pruebas (id ${it.pruebaId})`);
-    }
+    // Jos 2026-12-15: archivo/link opcionales; sin ellos se reenvía el arte actual.
+    const cambiaArte = !!((it.archivo && it.archivo.trim()) || (it.enlace_externo && it.enlace_externo.trim()));
     const prueba = await prisma.pruebas_color.findFirst({ where: { id: it.pruebaId, deleted_at: null } });
     if (!prueba) throw new Error(`Prueba #${it.pruebaId} no encontrada`);
     if (prueba.estatus !== 'rechazada') {
@@ -575,11 +591,11 @@ export async function reenviarPruebasBatch(input: {
     const updated = await prisma.pruebas_color.update({
       where: { id: it.pruebaId },
       data: {
-        archivo: it.archivo || '',
-        archivo_data: it.archivo_data || null,
-        enlace_externo: it.enlace_externo || null,
+        archivo: cambiaArte ? (it.archivo || '') : prueba.archivo,
+        archivo_data: cambiaArte ? (it.archivo_data || null) : prueba.archivo_data,
+        enlace_externo: cambiaArte ? (it.enlace_externo || null) : prueba.enlace_externo,
         nombre_arte: it.nombre_arte || prueba.nombre_arte,
-        notas: it.notas != null ? it.notas : prueba.notas,
+        notas: notasConCorreccion(it.notas != null ? it.notas : prueba.notas, it.nota_correccion, userNombre),
         estatus: 'revision_artes',
       },
     });
@@ -607,7 +623,18 @@ export async function reenviarPruebasBatch(input: {
       userId,
       pivot.archivo || '',
       pivot.nombre_arte || null,
-      { pruebaIdsBatch: pruebasActualizadas.map(p => p.id) },
+      {
+        pruebaIdsBatch: pruebasActualizadas.map(p => p.id),
+        // Jos 2026-12-15: notas de la corrección (una por arte) para Diseño.
+        notaCorreccion: items
+          .filter(it => (it.nota_correccion || '').trim())
+          .map(it => {
+            const p = pruebasActualizadas.find(x => x.id === it.pruebaId);
+            const nombre = p?.nombre_arte ? `${p.nombre_arte}: ` : '';
+            return `${nombre}${(it.nota_correccion || '').trim()}`;
+          })
+          .join(' | ') || null,
+      },
     );
     if (nuevaTareaId) {
       // Jos 2026-11-27: SOLO actualizar tarea_revision_id de pruebas que no
@@ -819,7 +846,7 @@ async function crearTareaRevisionArte(
   solicitanteId: number,
   arteUrl: string,
   nombreArte: string | null,
-  extras?: { pruebaIdsBatch?: number[] },
+  extras?: { pruebaIdsBatch?: number[]; notaCorreccion?: string | null },
 ): Promise<number | null> {
   const usuariosDiseno = await prisma.usuario.findMany({
     where: {
@@ -855,7 +882,7 @@ async function crearTareaRevisionArte(
   const esBatch = !!pruebaIdsBatch;
   const nTotal = pruebaIdsBatch ? pruebaIdsBatch.length : 1;
 
-  const descripcion = esBatch
+  const descripcionBase = esBatch
     ? [
         `${solicitanteNombre} solicitó una revisión de artes para el circuito #${scId} (${detalleCircuito}).`,
         `${nTotal} artes para revisar.`,
@@ -867,6 +894,9 @@ async function crearTareaRevisionArte(
         arteUrl ? `URL del arte: ${arteUrl}.` : null,
         `Revisar el arte y aprobar o rechazar antes de enviar al proveedor.`,
       ].filter(Boolean).join(' ');
+  // Jos 2026-12-15: nota que escribió el asesor al reenviar desde Corrección.
+  const notaCorreccion = (extras?.notaCorreccion || '').trim() || null;
+  const descripcion = notaCorreccion ? `${descripcionBase} Nota de la corrección: ${notaCorreccion}` : descripcionBase;
 
   const contenidoJson = {
     // pruebaColorId singular = primer id del batch (o el único cuando N=1).
@@ -880,6 +910,7 @@ async function crearTareaRevisionArte(
     solicitanteId,
     arte: arteUrl || null,
     nombreArte: nombreArte || null,
+    ...(notaCorreccion ? { notaCorreccion } : {}),
     origen: 'prueba_color_revision',
   };
 
@@ -1153,6 +1184,23 @@ async function notificarActualizacionEstatus(input: {
   // porque sugiere crear una prueba, no corregir el arte. Los estatus
   // informativos (no rechazo) siguen usando 'Prueba de Color'.
   const tipoTarea = esRechazo ? 'Corrección' : 'Prueba de Color';
+  // Jos 2026-12-15: si el arte pertenece a una carpeta (modelo de carpetas),
+  // la tarea lleva carpetaId/carpetaNombre/enlaceCliente/enlaceInterno
+  // (formato singular que ya entiende el front) para que la Corrección de
+  // UN arte muestre los enlaces del artículo igual que las tareas en lote.
+  let carpetaInfo: { carpetaId: number; carpetaNombre: string; enlaceCliente: string | null; enlaceInterno: string | null } | null = null;
+  try {
+    const fila = await prisma.pruebas_color.findUnique({ where: { id: prueba.id }, select: { carpeta_id: true } });
+    if (fila?.carpeta_id) {
+      const carp = await prisma.prueba_color_carpeta.findFirst({
+        where: { id: fila.carpeta_id, deleted_at: null },
+        select: { id: true, nombre_articulo: true, enlace_cliente: true, enlace_interno: true },
+      });
+      if (carp) carpetaInfo = { carpetaId: carp.id, carpetaNombre: carp.nombre_articulo, enlaceCliente: carp.enlace_cliente, enlaceInterno: carp.enlace_interno };
+    }
+  } catch (e) {
+    console.error('[pruebasColor.notificarActualizacionEstatus] carpeta de la prueba falló:', e);
+  }
   await prisma.tareas.create({
     data: {
       tipo: tipoTarea,
@@ -1176,6 +1224,7 @@ async function notificarActualizacionEstatus(input: {
         // Flags para el drawer de notificaciones (front)
         origen: esRechazo ? 'prueba_color_rechazo' : 'prueba_color_estatus',
         requiereNuevaVersion: esRechazo,
+        ...(carpetaInfo || {}),
         ...(motivoTrim ? { motivoRechazo: motivoTrim } : {}),
         // Adjuntos opcionales del rechazo (archivo/link). Si existen, el
         // drawer del creador los muestra junto al motivo.
@@ -2227,7 +2276,10 @@ export async function crearPruebaColorSolicitudCarpetas(
   for (const [i, c] of carpetas.entries()) {
     if (!c.nombre_articulo || !c.nombre_articulo.trim()) throw new Error(`carpetas[${i}].nombre_articulo requerido`);
     if (!Array.isArray(c.sc_ids) || c.sc_ids.length === 0) throw new Error(`carpetas[${i}].sc_ids debe incluir al menos un circuito`);
-    if (!Array.isArray(c.artes) || c.artes.length === 0) throw new Error(`carpetas[${i}].artes debe incluir al menos un arte`);
+    // Aylin/IMU 2026-12-15 (vía Jos): se permite mandar la solicitud solo con
+    // el enlace del cliente cuando aún no tienen los artes.
+    if (!Array.isArray(c.artes)) throw new Error(`carpetas[${i}].artes debe ser un arreglo`);
+    if (c.artes.length === 0 && !(c.enlace_cliente || '').trim()) throw new Error(`carpetas[${i}]: sube al menos un arte o indica el enlace del cliente`);
     for (const [j, a] of c.artes.entries()) {
       if (!a.archivo || !a.archivo.trim()) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
       if (!a.nombre_arte || !a.nombre_arte.trim()) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
@@ -2288,20 +2340,29 @@ export async function crearPruebaColorSolicitudCarpetas(
       const scRepresentativo = c.sc_ids[0];
       const pruebasIds: number[] = [];
       let v = 1;
-      for (const a of c.artes) {
+      // Aylin/IMU 2026-12-15 (vía Jos): carpeta sin artes = solo enlace del
+      // cliente. Se crea UNA prueba "enlace" (archivo vacío y enlace_externo =
+      // enlace cliente, como las pruebas legacy por link) para que revisión,
+      // aprobación y seguimiento sigan funcionando igual. Diseño revisa desde
+      // el link y al aprobar puede adjuntar el arte final.
+      const artesACrear: Array<{ archivo: string; archivo_data: string | null; nombre_arte: string; enlace_externo: string | null }> =
+        c.artes.length > 0
+          ? c.artes.map(a => ({ archivo: a.archivo.trim(), archivo_data: a.archivo_data || null, nombre_arte: a.nombre_arte.trim(), enlace_externo: null }))
+          : [{ archivo: '', archivo_data: null, nombre_arte: 'Enlace del cliente', enlace_externo: enlaceCliente || null }];
+      for (const a of artesACrear) {
         const prueba = await tx.pruebas_color.create({
           data: {
             propuesta_id: propuestaId,
             sc_id: scRepresentativo,
             campania_id: campaniaId,
             reserva_id: null,
-            archivo: a.archivo.trim(),
-            archivo_data: a.archivo_data || null,
+            archivo: a.archivo,
+            archivo_data: a.archivo_data,
             // Jos 2026-12-01: enlace_externo por arte queda deprecado — los
-            // enlaces viven ahora en la carpeta (cliente + interno). Dejamos
-            // en null para no confundir al front.
-            enlace_externo: null,
-            nombre_arte: a.nombre_arte.trim(),
+            // enlaces viven ahora en la carpeta (cliente + interno). Solo la
+            // prueba "enlace" de una carpeta sin artes lo trae (2026-12-15).
+            enlace_externo: a.enlace_externo,
+            nombre_arte: a.nombre_arte,
             notas: input.notas || null,
             estatus: 'revision_artes',
             tipo,
@@ -2515,6 +2576,7 @@ export async function listarCarpetasPorPropuesta(
   pruebas: Array<{
     id: number;
     archivo: string;
+    enlace_externo: string | null;
     nombre_arte: string | null;
     estatus: string;
     version: number;
@@ -2538,7 +2600,7 @@ export async function listarCarpetasPorPropuesta(
     prisma.pruebas_color.findMany({
       where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
       orderBy: { version: 'asc' },
-      select: { id: true, carpeta_id: true, archivo: true, nombre_arte: true, estatus: true, version: true },
+      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, estatus: true, version: true },
     }),
   ]);
 
@@ -2570,6 +2632,7 @@ export async function listarCarpetasPorPropuesta(
     pruebas: (pruebasPorCarpeta.get(c.id) || []).map(p => ({
       id: p.id,
       archivo: p.archivo,
+      enlace_externo: p.enlace_externo,
       nombre_arte: p.nombre_arte,
       estatus: p.estatus,
       version: p.version,
@@ -2644,7 +2707,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
   tarea_revision_id: number | null;
   estatus: string;
   sc_ids: number[];
-  pruebas: Array<{ id: number; archivo: string; nombre_arte: string | null; estatus: string; version: number }>;
+  pruebas: Array<{ id: number; archivo: string; enlace_externo: string | null; nombre_arte: string | null; estatus: string; version: number }>;
 }>> {
   const carpetas = await prisma.prueba_color_carpeta.findMany({
     where: { tarea_revision_id: tareaId, deleted_at: null },
@@ -2661,7 +2724,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
     prisma.pruebas_color.findMany({
       where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
       orderBy: { version: 'asc' },
-      select: { id: true, carpeta_id: true, archivo: true, nombre_arte: true, estatus: true, version: true },
+      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, estatus: true, version: true },
     }),
   ]);
 
@@ -2692,6 +2755,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
     pruebas: (pruebasPorCarpeta.get(c.id) || []).map(p => ({
       id: p.id,
       archivo: p.archivo,
+      enlace_externo: p.enlace_externo,
       nombre_arte: p.nombre_arte,
       estatus: p.estatus,
       version: p.version,
