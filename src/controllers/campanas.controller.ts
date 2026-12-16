@@ -4454,8 +4454,12 @@ export class CampanasController {
           END as tipo_de_cara_display,
 
           MAX(rsv.archivo) AS archivo,
+          -- Jos 2026-12-16: artes DIGITALES también en artes_detalle
+          -- (antes solo tradicionales). Sin esto, en digital el botón "Aprobar"
+          -- directo de Revisar y Aprobar nunca se habilitaba aunque el arte
+          -- viniera de una Revisión Anticipada aprobada o estuviera En Uso.
           MAX(at_grp.artes_all) AS artes_multiples,
-          MAX(at_grp.artes_detalle) AS artes_detalle,
+          COALESCE(MAX(at_grp.artes_detalle), MAX(dig_grp.artes_detalle)) AS artes_detalle,
 
           GROUP_CONCAT(DISTINCT epIn.id ORDER BY epIn.id SEPARATOR ',') AS epInId,
 
@@ -4513,6 +4517,27 @@ export class CampanasController {
             FROM artes_tradicionales
             GROUP BY id_reserva
           ) at_grp ON at_grp.id_reserva = rsv.id
+          -- Jos 2026-12-16: mismo detalle para artes digitales (imagenes_digitales).
+          -- 'nota' sale de comentario; se ignoran filas sin archivo.
+          LEFT JOIN (
+            SELECT id_reserva,
+                   GROUP_CONCAT(DISTINCT archivo ORDER BY spot SEPARATOR '||') as artes_all,
+                   CAST(
+                     JSON_ARRAYAGG(
+                       JSON_OBJECT(
+                         'archivo', archivo,
+                         'nota', COALESCE(comentario, ''),
+                         'spot', spot,
+                         'nombre_arte', nombre_arte,
+                         'estatus_operaciones', estatus_operaciones,
+                         'nombre_generico', nombre_generico
+                       )
+                     ) AS CHAR
+                   ) as artes_detalle
+            FROM imagenes_digitales
+            WHERE archivo IS NOT NULL AND archivo != ''
+            GROUP BY id_reserva
+          ) dig_grp ON dig_grp.id_reserva = rsv.id
         WHERE
           cm.id = ?
           AND rsv.deleted_at IS NULL
