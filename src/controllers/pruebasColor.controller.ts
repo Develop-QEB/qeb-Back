@@ -488,10 +488,12 @@ export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): P
       if (artes.length === 0 && !enlace) throw new Error(`carpetas[${i}]: sube al menos un arte o indica el enlace del cliente`);
       const artesLimpios = artes.map((a, j) => {
         const archivo = typeof a.archivo === 'string' ? a.archivo.trim() : '';
-        if (!archivo) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
         const nombreArte = typeof a.nombre_arte === 'string' ? a.nombre_arte.trim() : '';
+        // Jos 2026-12-17 (ticket IMU 82501): un arte con puro nombre (sin
+        // archivo) también es una versión; el service le pone el enlace del
+        // cliente de la carpeta. Lo único obligatorio es el nombre.
         if (!nombreArte) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
-        return { archivo, archivo_data: a.archivo_data || null, nombre_arte: nombreArte };
+        return { archivo, archivo_data: archivo ? (a.archivo_data || null) : null, nombre_arte: nombreArte };
       });
       return {
         nombre_articulo: nombre,
