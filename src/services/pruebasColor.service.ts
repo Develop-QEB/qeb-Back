@@ -2245,6 +2245,8 @@ export interface CrearSolicitudCarpetasInput {
     sc_ids: number[];
     enlace_cliente?: string | null;
     artes: Array<{
+      // Jos 2026-12-17: '' = arte con puro nombre (sin archivo); se crea con
+      // el enlace del cliente de la carpeta como enlace_externo.
       archivo: string;
       archivo_data?: string | null;
       nombre_arte: string;
@@ -2281,7 +2283,8 @@ export async function crearPruebaColorSolicitudCarpetas(
     if (!Array.isArray(c.artes)) throw new Error(`carpetas[${i}].artes debe ser un arreglo`);
     if (c.artes.length === 0 && !(c.enlace_cliente || '').trim()) throw new Error(`carpetas[${i}]: sube al menos un arte o indica el enlace del cliente`);
     for (const [j, a] of c.artes.entries()) {
-      if (!a.archivo || !a.archivo.trim()) throw new Error(`carpetas[${i}].artes[${j}].archivo requerido`);
+      // Jos 2026-12-17 (ticket IMU 82501): archivo opcional; un arte con puro
+      // nombre es una versión que va con el enlace del cliente de la carpeta.
       if (!a.nombre_arte || !a.nombre_arte.trim()) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
     }
   }
@@ -2345,9 +2348,22 @@ export async function crearPruebaColorSolicitudCarpetas(
       // enlace cliente, como las pruebas legacy por link) para que revisión,
       // aprobación y seguimiento sigan funcionando igual. Diseño revisa desde
       // el link y al aprobar puede adjuntar el arte final.
+      // Jos 2026-12-17 (ticket IMU 82501): un arte con puro nombre (sin
+      // archivo) también es una versión: se crea con archivo vacío y con el
+      // enlace del cliente de la carpeta como enlace_externo (igual que la
+      // prueba "enlace"), respetando el nombre que capturó el usuario. Antes
+      // el front los descartaba y solo quedaba la prueba "Enlace del cliente".
       const artesACrear: Array<{ archivo: string; archivo_data: string | null; nombre_arte: string; enlace_externo: string | null }> =
         c.artes.length > 0
-          ? c.artes.map(a => ({ archivo: a.archivo.trim(), archivo_data: a.archivo_data || null, nombre_arte: a.nombre_arte.trim(), enlace_externo: null }))
+          ? c.artes.map(a => {
+              const archivo = (a.archivo || '').trim();
+              return {
+                archivo,
+                archivo_data: archivo ? (a.archivo_data || null) : null,
+                nombre_arte: a.nombre_arte.trim(),
+                enlace_externo: archivo ? null : (enlaceCliente || null),
+              };
+            })
           : [{ archivo: '', archivo_data: null, nombre_arte: 'Enlace del cliente', enlace_externo: enlaceCliente || null }];
       for (const a of artesACrear) {
         const prueba = await tx.pruebas_color.create({
