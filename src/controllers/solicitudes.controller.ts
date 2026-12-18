@@ -3107,6 +3107,19 @@ export class SolicitudesController {
         where: { id_propuesta: propuesta.id },
       }) : null;
 
+      // Solo Impresiones: si TODOS los circuitos son de impresión (IM-) no hay
+      // inventario que reservar → la propuesta nace 'Atendida' y Tráfico no
+      // recibe tarea/correo "Atender Propuesta".
+      let soloImpresiones = false;
+      if (propuesta) {
+        const artsCaras = await prisma.solicitudCaras.findMany({
+          where: { idquote: propuesta.id.toString() },
+          select: { articulo: true },
+        });
+        soloImpresiones = artsCaras.length > 0
+          && artsCaras.every(c => String(c.articulo || '').trim().toUpperCase().startsWith('IM'));
+      }
+
       // Declarar involucrados ANTES de la transacción para usarlos después
       const involucrados = new Set<number>();
 
@@ -3137,7 +3150,7 @@ export class SolicitudesController {
           await tx.propuesta.update({
             where: { id: propuesta.id },
             data: {
-              status: 'Abierto',
+              status: soloImpresiones ? 'Atendida' : 'Abierto',
               // Update asignados if provided, otherwise keep existing
               ...(asignados && asignados.length > 0 ? {
                 asignado: asignadoNombres,
@@ -3260,8 +3273,8 @@ export class SolicitudesController {
               : usuariosTraficoRaw;
           }
 
-          //  tarea para usuario de Tráfico
-          for (const usuarioTrafico of usuariosTrafico) {
+          //  tarea para usuario de Tráfico (no aplica en Solo Impresiones)
+          for (const usuarioTrafico of (soloImpresiones ? [] : usuariosTrafico)) {
             await tx.tareas.create({
               data: {
                 fecha_inicio: ahoraMx,
@@ -3356,6 +3369,21 @@ export class SolicitudesController {
               detalles: 'Se ha creado la propuesta.',
             },
           });
+          if (soloImpresiones) {
+            await tx.historial.create({
+              data: {
+                tipo: 'Propuesta',
+                ref_id: propuesta.id,
+                accion: 'Cambio de estado',
+                fecha_hora: new Date(),
+                detalles: JSON.stringify({
+                  usuario: userName,
+                  cambios: [{ campo: 'Estado', label: 'Estado', antes: 'Abierto', despues: 'Atendida' }],
+                  motivo: 'Solo impresiones: no requiere inventario, se atiende automáticamente.',
+                }),
+              },
+            });
+          }
         }
 
         // Crear notificación para cada involucrado
@@ -3502,7 +3530,7 @@ export class SolicitudesController {
           : usuariosTraficoRaw;
       }
 
-      for (const usuarioTrafico of usuariosTrafico) {
+      for (const usuarioTrafico of (soloImpresiones ? [] : usuariosTrafico)) {
         if (usuarioTrafico.correo_electronico
             && await correoPermitido(usuarioTrafico.id, 'tarea', 'Seguimiento')) {
           enviarCorreoTarea(
@@ -3529,7 +3557,10 @@ export class SolicitudesController {
 
       res.json({
         success: true,
-        message: 'Solicitud atendida exitosamente',
+        message: soloImpresiones
+          ? 'Solicitud atendida. Solo impresiones: la propuesta quedó Atendida automáticamente.'
+          : 'Solicitud atendida exitosamente',
+        soloImpresiones,
       });
       // Enviar correo
       const usuariosNotificar = await prisma.usuario.findMany({
