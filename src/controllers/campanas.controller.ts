@@ -4623,19 +4623,12 @@ export class CampanasController {
           MAX(rsv.APS) AS APS,
           MAX(rsv.tarea) AS tarea,
           -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte".
-          -- 1 si alguna reserva del renglón aparece en un historial tipo Arte /
-          -- accion 'Cambio de Arte' de esta propuesta (detalles JSON con
-          -- reservaIds). El CASE evita que JSON_EXTRACT truene con detalles
-          -- de texto plano de otros registros de arte.
-          MAX(CASE WHEN EXISTS (
-            SELECT 1 FROM historial h
-            WHERE h.tipo = 'Arte'
-              AND h.ref_id = ct.id_propuesta
-              AND h.accion = 'Cambio de Arte'
-              AND CASE WHEN JSON_VALID(h.detalles)
-                       THEN JSON_CONTAINS(JSON_EXTRACT(h.detalles, '$.reservaIds'), CAST(rsv.id AS JSON))
-                       ELSE 0 END = 1
-          ) THEN 1 ELSE 0 END) AS cambio_arte,
+          -- cambioArte guarda el motivo en comentario_rechazo con el prefijo
+          -- 'Cambio de Arte: ' (ver CAMBIO_ARTE_PREFIJO); la marca se pierde sola
+          -- cuando el arte nuevo se aprueba/rechaza y el comentario se reescribe.
+          -- Sin JSON ni subconsulta a historial: stage corre MariaDB (no soporta
+          -- CAST AS JSON) y historial no tiene índice por tipo/ref_id.
+          MAX(CASE WHEN rsv.comentario_rechazo LIKE 'Cambio de Arte:%' THEN 1 ELSE 0 END) AS cambio_arte,
 
           MAX(CASE
             WHEN rsv.tarea IS NOT NULL AND rsv.tarea != '' THEN rsv.tarea
@@ -4876,19 +4869,12 @@ export class CampanasController {
           MAX(cat.numero_catorcena) AS numero_catorcena,
           MAX(cat.año) AS anio_catorcena,
           -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte".
-          -- 1 si alguna reserva del renglón aparece en un historial tipo Arte /
-          -- accion 'Cambio de Arte' de esta propuesta (detalles JSON con
-          -- reservaIds). El CASE evita que JSON_EXTRACT truene con detalles
-          -- de texto plano de otros registros de arte.
-          MAX(CASE WHEN EXISTS (
-            SELECT 1 FROM historial h
-            WHERE h.tipo = 'Arte'
-              AND h.ref_id = ct.id_propuesta
-              AND h.accion = 'Cambio de Arte'
-              AND CASE WHEN JSON_VALID(h.detalles)
-                       THEN JSON_CONTAINS(JSON_EXTRACT(h.detalles, '$.reservaIds'), CAST(rsv.id AS JSON))
-                       ELSE 0 END = 1
-          ) THEN 1 ELSE 0 END) AS cambio_arte,
+          -- cambioArte guarda el motivo en comentario_rechazo con el prefijo
+          -- 'Cambio de Arte: ' (ver CAMBIO_ARTE_PREFIJO); la marca se pierde sola
+          -- cuando el arte nuevo se aprueba/rechaza y el comentario se reescribe.
+          -- Sin JSON ni subconsulta a historial: stage corre MariaDB (no soporta
+          -- CAST AS JSON) y historial no tiene índice por tipo/ref_id.
+          MAX(CASE WHEN rsv.comentario_rechazo LIKE 'Cambio de Arte:%' THEN 1 ELSE 0 END) AS cambio_arte,
           MIN(inv.id) as grupo_completo_id
         FROM inventarios inv
           INNER JOIN espacio_inventario epIn ON inv.id = epIn.inventario_id
@@ -4952,17 +4938,13 @@ export class CampanasController {
           MAX(sc.tipo) AS tipo_medio,
           MAX(cat.numero_catorcena) AS numero_catorcena,
           MAX(cat.año) AS anio_catorcena,
-          -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte"
-          -- (misma subconsulta que en el modo agrupado).
-          MAX(CASE WHEN EXISTS (
-            SELECT 1 FROM historial h
-            WHERE h.tipo = 'Arte'
-              AND h.ref_id = ct.id_propuesta
-              AND h.accion = 'Cambio de Arte'
-              AND CASE WHEN JSON_VALID(h.detalles)
-                       THEN JSON_CONTAINS(JSON_EXTRACT(h.detalles, '$.reservaIds'), CAST(rsv.id AS JSON))
-                       ELSE 0 END = 1
-          ) THEN 1 ELSE 0 END) AS cambio_arte,
+          -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte".
+          -- cambioArte guarda el motivo en comentario_rechazo con el prefijo
+          -- 'Cambio de Arte: ' (ver CAMBIO_ARTE_PREFIJO); la marca se pierde sola
+          -- cuando el arte nuevo se aprueba/rechaza y el comentario se reescribe.
+          -- Sin JSON ni subconsulta a historial: stage corre MariaDB (no soporta
+          -- CAST AS JSON) y historial no tiene índice por tipo/ref_id.
+          MAX(CASE WHEN rsv.comentario_rechazo LIKE 'Cambio de Arte:%' THEN 1 ELSE 0 END) AS cambio_arte,
           COALESCE(MAX(rsv.grupo_completo_id), MIN(inv.id)) as grupo_completo_id
         FROM inventarios inv
           INNER JOIN espacio_inventario epIn ON inv.id = epIn.inventario_id
@@ -5572,15 +5554,17 @@ export class CampanasController {
    *      filas de artes_tradicionales / imagenes_digitales y las tareas que las
    *      referencian);
    *   b) la reserva queda sin arte (archivo NULL, arte_aprobado '', tarea NULL,
-   *      instalado 0) y el motivo se guarda en comentario_rechazo; estatus,
+   *      instalado 0) y el motivo se guarda en comentario_rechazo con el prefijo
+   *      'Cambio de Arte: ' (esa marca es la que leen getInventarioSinArte /
+   *      getInventarioConArte para el badge "Cambio de Arte"); estatus,
    *      imagen_testigo y fecha_testigo se conservan;
    *   c) se borran sus filas por-arte;
    *   d) se saca la reserva de ids_reservas de cada tarea; la tarea que queda
    *      vacía se marca Cancelado + " (Cambio de Arte)" en descripcion (NO se
    *      borra, a diferencia de Limpiar Arte);
    *   e) historial tipo 'Arte' / accion 'Cambio de Arte' con detalles JSON
-   *      ({ reservaIds, motivo, previo, tareas }). Ese registro alimenta el badge
-   *      "Cambio de Arte" de getInventarioSinArte / getInventarioConArte.
+   *      ({ reservaIds, motivo, previo, tareas }) como bitácora de quién, cuándo
+   *      y qué había antes (solo auditoría; el badge no lo consulta).
    * Todo dentro de una transacción. La cara regresa a "Subir Artes" y sigue el
    * flujo normal (Asignar arte -> Revisión -> Impresión -> Recepción ->
    * Instalación -> Testigo).
@@ -5609,7 +5593,10 @@ export class CampanasController {
         return;
       }
       // comentario_rechazo es VARCHAR(255): se recorta para no tirar el UPDATE.
-      const motivoDb = motivo.slice(0, 255);
+      // El prefijo es la marca que leen getInventarioSinArte / getInventarioConArte
+      // para el badge "Cambio de Arte" (columna cambio_arte).
+      const CAMBIO_ARTE_PREFIJO = 'Cambio de Arte: ';
+      const motivoDb = (CAMBIO_ARTE_PREFIJO + motivo).slice(0, 255);
 
       console.log('cambioArte - campana:', campanaId, 'reservaIds:', reservaIds);
 
