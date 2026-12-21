@@ -2,6 +2,7 @@ import { Response } from 'express';
 import prisma from '../utils/prisma';
 import { cache } from '../utils/cache';
 import { Prisma } from '@prisma/client';
+import { resolverCadenaTareas } from '../services/pruebasColor.service';
 import { AuthRequest } from '../types';
 import {
   aprobarCaras,
@@ -563,17 +564,24 @@ export class NotificacionesController {
       }
 
       // Obtener comentarios según el tipo de tarea
-      const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción'];
+      // Jos 2026-12-17 (Asana 1216760439486661): las tareas de pruebas de color también usan comentarios_revision_artes (bitácora).
+
+      const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción', 'Seguimiento Prueba de color', 'Prueba de Color'];
       const isArtReviewTask = GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
       let comentarios: { id: number; autor_id: number; autor_nombre: string; autor_foto: string | null; contenido: string; fecha: Date; solicitud_id?: number; tarea_id?: number }[] = [];
 
       if (isArtReviewTask) {
         // Para tareas de Revisión de artes / Corrección: usar tabla comentarios_revision_artes con tarea_id
-        const rawComentarios = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date }[]>`
-          SELECT id, tarea_id, autor_id, autor_nombre, contenido, fecha
-          FROM comentarios_revision_artes
-          WHERE tarea_id = ${tarea.id}
-          ORDER BY fecha DESC
+        // Jos 2026-12-17 (Asana 1216760439486661): bitácora compartida — se leen
+        // los comentarios de TODAS las tareas de la misma cadena de artes
+        // (revisión, corrección, seguimiento...) y se indica de cuál vienen.
+        const cadenaTareas = await resolverCadenaTareas(tarea.id);
+        const rawComentarios = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date; tarea_tipo: string | null; tarea_titulo: string | null }[]>`
+          SELECT c.id, c.tarea_id, c.autor_id, c.autor_nombre, c.contenido, c.fecha, t.tipo AS tarea_tipo, t.titulo AS tarea_titulo
+          FROM comentarios_revision_artes c
+          LEFT JOIN tareas t ON t.id = c.tarea_id
+          WHERE c.tarea_id IN (${Prisma.join(cadenaTareas)})
+          ORDER BY c.fecha DESC
         `;
 
         // Obtener fotos de los autores
@@ -592,6 +600,8 @@ export class NotificacionesController {
           contenido: c.contenido,
           fecha: c.fecha,
           tarea_id: c.tarea_id,
+          tarea_tipo: c.tarea_tipo,
+          tarea_titulo: c.tarea_titulo,
         }));
       } else if (tarea.id_solicitud) {
         // Para otras tareas: usar tabla comentarios con solicitud_id
@@ -1402,7 +1412,10 @@ export class NotificacionesController {
         return;
       }
 
-      const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción'];
+      // Jos 2026-12-17 (Asana 1216760439486661): las tareas de pruebas de color también usan comentarios_revision_artes (bitácora).
+
+
+      const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción', 'Seguimiento Prueba de color', 'Prueba de Color'];
       const isArtReviewTask = GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
       const userName = req.user?.nombre || 'Usuario';
 
@@ -1503,6 +1516,26 @@ export class NotificacionesController {
         involucrados.add(solicitudData.usuario_id);
       }
 
+      // Jos 2026-12-17 (Asana 1216760439486661): bitácora compartida — también
+      // se avisa a responsables y asignados de las demás tareas de la cadena.
+      if (isArtReviewTask) {
+        try {
+          const cadena = (await resolverCadenaTareas(tarea.id)).filter(id => id !== tarea.id);
+          if (cadena.length > 0) {
+            const otras = await prisma.tareas.findMany({ where: { id: { in: cadena } }, select: { id_responsable: true, id_asignado: true } });
+            for (const o of otras) {
+              if (o.id_responsable && o.id_responsable !== userId) involucrados.add(o.id_responsable);
+              for (const parte of String(o.id_asignado || '').split(',')) {
+                const n = parseInt(parte.trim(), 10);
+                if (!isNaN(n) && n !== userId) involucrados.add(n);
+              }
+            }
+          }
+        } catch (errCadena) {
+          console.warn('addComment: no se pudo resolver la cadena de tareas:', errCadena);
+        }
+      }
+
       // Crear una notificación para cada involucrado — try/catch por cada una
       const now = new Date();
       const fechaFin = new Date(now.getTime() + 24 * 60 * 60 * 1000); // +1 día
@@ -1568,16 +1601,24 @@ export class NotificacionesController {
         return;
       }
 
-      const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción'];
+      // Jos 2026-12-17 (Asana 1216760439486661): las tareas de pruebas de color también usan comentarios_revision_artes (bitácora).
+
+
+      const GESTION_ARTES_TIPOS = ['Revisión de artes', 'Revision de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión', 'Testigo', 'Programación', 'Recepción', 'Producción', 'Seguimiento Prueba de color', 'Prueba de Color'];
       const isArtReviewTask = GESTION_ARTES_TIPOS.includes(tarea.tipo || '');
 
       if (isArtReviewTask) {
         // Para tareas de Revisión de artes / Corrección: usar tabla comentarios_revision_artes
-        const rawComentarios = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date }[]>`
-          SELECT id, tarea_id, autor_id, autor_nombre, contenido, fecha
-          FROM comentarios_revision_artes
-          WHERE tarea_id = ${tarea.id}
-          ORDER BY fecha DESC
+        // Jos 2026-12-17 (Asana 1216760439486661): bitácora compartida — se leen
+        // los comentarios de TODAS las tareas de la misma cadena de artes
+        // (revisión, corrección, seguimiento...) y se indica de cuál vienen.
+        const cadenaTareas = await resolverCadenaTareas(tarea.id);
+        const rawComentarios = await prisma.$queryRaw<{ id: number; tarea_id: number; autor_id: number; autor_nombre: string; contenido: string; fecha: Date; tarea_tipo: string | null; tarea_titulo: string | null }[]>`
+          SELECT c.id, c.tarea_id, c.autor_id, c.autor_nombre, c.contenido, c.fecha, t.tipo AS tarea_tipo, t.titulo AS tarea_titulo
+          FROM comentarios_revision_artes c
+          LEFT JOIN tareas t ON t.id = c.tarea_id
+          WHERE c.tarea_id IN (${Prisma.join(cadenaTareas)})
+          ORDER BY c.fecha DESC
         `;
 
         const autorIds = [...new Set(rawComentarios.map(c => c.autor_id))];
@@ -1595,6 +1636,8 @@ export class NotificacionesController {
           contenido: c.contenido,
           fecha: c.fecha,
           tarea_id: c.tarea_id,
+          tarea_tipo: c.tarea_tipo,
+          tarea_titulo: c.tarea_titulo,
         }));
 
         res.json({ success: true, data: mappedComentarios });
