@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import prisma from '../utils/prisma';
 import { emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { logHistorial } from '../utils/historial';
+import { enviarCorreoTareaAsignada } from './correoTareas.service';
 
 // Servicio de pruebas de color — feedback 2026-08-15.
 // Punto de entrada desde: (a) botones de accion del renglón de propuestas,
@@ -940,6 +941,8 @@ async function crearTareaRevisionArte(
       fecha_fin: fechaFin,
     },
   });
+  // Jos 2026-12-17 (Asana 1216760439486661): correo a Diseño por la Revisión.
+  void enviarCorreoTareaAsignada(tarea.id).catch(e => console.error('[pruebasColor] correo Revisión falló:', e));
   return tarea.id;
 }
 
@@ -1201,7 +1204,7 @@ async function notificarActualizacionEstatus(input: {
   } catch (e) {
     console.error('[pruebasColor.notificarActualizacionEstatus] carpeta de la prueba falló:', e);
   }
-  await prisma.tareas.create({
+  const tareaEstatus = await prisma.tareas.create({
     data: {
       tipo: tipoTarea,
       titulo: esRechazo
@@ -1235,6 +1238,10 @@ async function notificarActualizacionEstatus(input: {
       fecha_fin: fechaFin,
     },
   });
+  // Jos 2026-12-17 (Asana 1216760439486661): correo de la Corrección al analista.
+  if (esRechazo) {
+    void enviarCorreoTareaAsignada(tareaEstatus.id).catch(e => console.error('[pruebasColor] correo Corrección falló:', e));
+  }
 }
 
 export interface ListarFiltro {
@@ -1608,7 +1615,7 @@ async function crearTareaRechazoAgrupada(
 
   const unica = carpetasInfo.length === 1 ? carpetasInfo[0] : null;
 
-  await prisma.tareas.create({
+  const tareaCorreccion = await prisma.tareas.create({
     data: {
       tipo: 'Corrección',
       titulo: `Corrección de ${pruebas.length} arte${pruebas.length === 1 ? '' : 's'} - Propuesta #${ref.propuesta_id} (subir nueva versión)`,
@@ -1645,6 +1652,8 @@ async function crearTareaRechazoAgrupada(
       fecha_fin: fechaFin,
     },
   });
+  // Jos 2026-12-17 (Asana 1216760439486661): correo de la Corrección al analista.
+  void enviarCorreoTareaAsignada(tareaCorreccion.id).catch(e => console.error('[pruebasColor] correo Corrección (lote) falló:', e));
 }
 
 // Cierra (marca como Atendido) la tarea abierta ligada a una prueba
@@ -1689,6 +1698,86 @@ async function cerrarTareaAsociada(pruebaId: number, tipo: string, actorNombre: 
  * la ventana de prueba de color muestra estas tareas para que el analista
  * las consuma sin ir al módulo de Tareas.
  */
+// Jos 2026-12-17 (Asana 1216760439486661): bitácora de comentarios compartida.
+// Devuelve los ids de TODAS las tareas de la misma cadena de artes (revisión,
+// corrección, seguimiento, impresión, recepción...) a partir de cualquiera de
+// ellas. La cadena se arma con las pruebas de color referenciadas en
+// contenido (pruebaColorId / pruebaColorIds / carpetaIds), sus hermanas por
+// tarea_revision_id y por lote de carpetas (solicitud_batch_id). Si la tarea
+// no es de pruebas de color devuelve solo su propio id (comportamiento previo).
+const TIPOS_CADENA_ARTES = [
+  'Revisión de artes', 'Revision de artes', 'Corrección', 'Correccion',
+  'Seguimiento Prueba de color', 'Prueba de Color', 'Impresión', 'Recepción',
+];
+export async function resolverCadenaTareas(tareaId: number): Promise<number[]> {
+  const tarea = await prisma.tareas.findUnique({ where: { id: tareaId }, select: { id: true, contenido: true } });
+  if (!tarea?.contenido) return [tareaId];
+  let c: Record<string, unknown> | null = null;
+  try { c = JSON.parse(tarea.contenido); } catch { return [tareaId]; }
+  if (!c || typeof c !== 'object') return [tareaId];
+
+  const idsPrueba = new Set<number>();
+  const base = Number(c.pruebaColorId);
+  if (Number.isFinite(base) && base > 0) idsPrueba.add(base);
+  if (Array.isArray(c.pruebaColorIds)) {
+    for (const v of c.pruebaColorIds as unknown[]) { const n = Number(v); if (Number.isFinite(n) && n > 0) idsPrueba.add(n); }
+  }
+  const carpetaIdsContenido = Array.isArray(c.carpetaIds)
+    ? (c.carpetaIds as unknown[]).map(v => Number(v)).filter(n => Number.isFinite(n) && n > 0)
+    : [];
+  if (carpetaIdsContenido.length > 0) {
+    const deCarpetas = await prisma.pruebas_color.findMany({ where: { carpeta_id: { in: carpetaIdsContenido }, deleted_at: null }, select: { id: true } });
+    for (const p of deCarpetas) idsPrueba.add(p.id);
+  }
+  if (idsPrueba.size === 0) return [tareaId];
+
+  const pruebas = await prisma.pruebas_color.findMany({
+    where: { id: { in: [...idsPrueba] } },
+    select: { id: true, tarea_revision_id: true, carpeta_id: true, propuesta_id: true, campania_id: true },
+  });
+  const revisionIds = [...new Set(pruebas.map(p => p.tarea_revision_id).filter((v): v is number => !!v))];
+  const carpetaIds = [...new Set(pruebas.map(p => p.carpeta_id).filter((v): v is number => !!v))];
+  let carpetasLote: number[] = [];
+  if (carpetaIds.length > 0) {
+    const carpetas = await prisma.prueba_color_carpeta.findMany({ where: { id: { in: carpetaIds } }, select: { solicitud_batch_id: true } });
+    const lotes = [...new Set(carpetas.map(k => k.solicitud_batch_id).filter((v): v is string => !!v))];
+    if (lotes.length > 0) {
+      const delLote = await prisma.prueba_color_carpeta.findMany({ where: { solicitud_batch_id: { in: lotes } }, select: { id: true } });
+      carpetasLote = delLote.map(k => k.id);
+    }
+  }
+  const condHermanas: Array<Record<string, unknown>> = [];
+  if (revisionIds.length > 0) condHermanas.push({ tarea_revision_id: { in: revisionIds } });
+  if (carpetasLote.length > 0) condHermanas.push({ carpeta_id: { in: carpetasLote } });
+  if (condHermanas.length > 0) {
+    const hermanas = await prisma.pruebas_color.findMany({ where: { deleted_at: null, OR: condHermanas }, select: { id: true } });
+    for (const h of hermanas) idsPrueba.add(h.id);
+  }
+
+  const propuestaIds = [...new Set(pruebas.map(p => p.propuesta_id).filter((v): v is number => !!v))];
+  const campaniaIds = [...new Set(pruebas.map(p => p.campania_id).filter((v): v is number => !!v))];
+  const condAlcance: Array<Record<string, unknown>> = [];
+  if (propuestaIds.length > 0) condAlcance.push({ id_propuesta: { in: propuestaIds.map(String) } });
+  if (campaniaIds.length > 0) condAlcance.push({ campania_id: { in: campaniaIds } });
+  if (condAlcance.length === 0) return [tareaId];
+
+  const tareas = await prisma.tareas.findMany({
+    where: { tipo: { in: TIPOS_CADENA_ARTES }, OR: condAlcance },
+    select: { id: true, contenido: true },
+  });
+  const cadena = new Set<number>([tareaId]);
+  for (const t of tareas) {
+    if (!t.contenido) continue;
+    try {
+      const tc = JSON.parse(t.contenido);
+      const pid = Number(tc?.pruebaColorId);
+      if (Number.isFinite(pid) && idsPrueba.has(pid)) { cadena.add(t.id); continue; }
+      if (Array.isArray(tc?.pruebaColorIds) && (tc.pruebaColorIds as unknown[]).some(v => idsPrueba.has(Number(v)))) cadena.add(t.id);
+    } catch { /* contenido no JSON: no pertenece a la cadena */ }
+  }
+  return [...cadena];
+}
+
 export async function listarTareasAsociadas(pruebaId: number) {
   // Jos 2026-11-27: si la prueba pertenece a un batch (tarea_revision_id),
   // el drawer muestra las tareas de TODAS las pruebas del batch (aprobadas,
@@ -2569,6 +2658,8 @@ async function crearTareaRevisionArteMultiCarpeta(opts: {
   // detalleCircuito queda en el descripcion/contenido para visibilidad del
   // revisor; no existe columna propia en el modelo de tareas.
   void detalleCircuito;
+  // Jos 2026-12-17 (Asana 1216760439486661): correo a Diseño por la Revisión.
+  void enviarCorreoTareaAsignada(tarea.id).catch(e => console.error('[pruebasColor] correo Revisión (carpetas) falló:', e));
   return tarea.id;
 }
 
