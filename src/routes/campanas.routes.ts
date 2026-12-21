@@ -102,6 +102,11 @@ router.post('/:id/completar-correccion', campanasController.completarCorreccionE
 router.patch('/:id/artes/estatus-operaciones', campanasController.updateArteEstatusOperaciones.bind(campanasController));
 router.post('/:id/instalado', campanasController.updateInstalado.bind(campanasController));
 router.post('/:id/check-reservas-tareas', campanasController.checkReservasTareas.bind(campanasController));
+// Jos 2026-12-17 (Asana 1221633948755543): Cambio de Arte. Reinicia el flujo de
+// arte de caras que ya pasaron la aprobación: limpia el arte, saca las reservas
+// de sus tareas (la que queda vacía se cancela) y deja huella en historial para
+// el badge "Cambio de Arte" del gestor. Misma auth que el resto de rutas de artes.
+router.post('/:id/cambio-arte', campanasController.cambioArte.bind(campanasController));
 router.delete('/:id/limpiar-artes-prueba', campanasController.limpiarArtesPrueba.bind(campanasController));
 
 // Comentarios de Revisión de Artes (por tarea)

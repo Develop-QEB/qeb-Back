@@ -4622,6 +4622,20 @@ export class CampanasController {
           MAX(rsv.instalado) AS instalado,
           MAX(rsv.APS) AS APS,
           MAX(rsv.tarea) AS tarea,
+          -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte".
+          -- 1 si alguna reserva del renglón aparece en un historial tipo Arte /
+          -- accion 'Cambio de Arte' de esta propuesta (detalles JSON con
+          -- reservaIds). El CASE evita que JSON_EXTRACT truene con detalles
+          -- de texto plano de otros registros de arte.
+          MAX(CASE WHEN EXISTS (
+            SELECT 1 FROM historial h
+            WHERE h.tipo = 'Arte'
+              AND h.ref_id = ct.id_propuesta
+              AND h.accion = 'Cambio de Arte'
+              AND CASE WHEN JSON_VALID(h.detalles)
+                       THEN JSON_CONTAINS(JSON_EXTRACT(h.detalles, '$.reservaIds'), CAST(rsv.id AS JSON))
+                       ELSE 0 END = 1
+          ) THEN 1 ELSE 0 END) AS cambio_arte,
 
           MAX(CASE
             WHEN rsv.tarea IS NOT NULL AND rsv.tarea != '' THEN rsv.tarea
@@ -4861,6 +4875,20 @@ export class CampanasController {
           CASE WHEN COUNT(DISTINCT sc.tipo) > 1 THEN 'Varios' ELSE MAX(sc.tipo) END AS tipo_medio,
           MAX(cat.numero_catorcena) AS numero_catorcena,
           MAX(cat.año) AS anio_catorcena,
+          -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte".
+          -- 1 si alguna reserva del renglón aparece en un historial tipo Arte /
+          -- accion 'Cambio de Arte' de esta propuesta (detalles JSON con
+          -- reservaIds). El CASE evita que JSON_EXTRACT truene con detalles
+          -- de texto plano de otros registros de arte.
+          MAX(CASE WHEN EXISTS (
+            SELECT 1 FROM historial h
+            WHERE h.tipo = 'Arte'
+              AND h.ref_id = ct.id_propuesta
+              AND h.accion = 'Cambio de Arte'
+              AND CASE WHEN JSON_VALID(h.detalles)
+                       THEN JSON_CONTAINS(JSON_EXTRACT(h.detalles, '$.reservaIds'), CAST(rsv.id AS JSON))
+                       ELSE 0 END = 1
+          ) THEN 1 ELSE 0 END) AS cambio_arte,
           MIN(inv.id) as grupo_completo_id
         FROM inventarios inv
           INNER JOIN espacio_inventario epIn ON inv.id = epIn.inventario_id
@@ -4924,6 +4952,17 @@ export class CampanasController {
           MAX(sc.tipo) AS tipo_medio,
           MAX(cat.numero_catorcena) AS numero_catorcena,
           MAX(cat.año) AS anio_catorcena,
+          -- Jos 2026-12-17 (Asana 1221633948755543): badge "Cambio de Arte"
+          -- (misma subconsulta que en el modo agrupado).
+          MAX(CASE WHEN EXISTS (
+            SELECT 1 FROM historial h
+            WHERE h.tipo = 'Arte'
+              AND h.ref_id = ct.id_propuesta
+              AND h.accion = 'Cambio de Arte'
+              AND CASE WHEN JSON_VALID(h.detalles)
+                       THEN JSON_CONTAINS(JSON_EXTRACT(h.detalles, '$.reservaIds'), CAST(rsv.id AS JSON))
+                       ELSE 0 END = 1
+          ) THEN 1 ELSE 0 END) AS cambio_arte,
           COALESCE(MAX(rsv.grupo_completo_id), MIN(inv.id)) as grupo_completo_id
         FROM inventarios inv
           INNER JOIN espacio_inventario epIn ON inv.id = epIn.inventario_id
@@ -5521,6 +5560,223 @@ export class CampanasController {
         success: false,
         error: message,
       });
+    }
+  }
+
+  /**
+   * Jos 2026-12-17 (Asana 1221633948755543): Cambio de Arte.
+   *
+   * Reinicia el flujo de arte de caras que ya pasaron la aprobación (incluso ya
+   * instaladas) sin tocar la biblioteca de artes de la campaña:
+   *   a) snapshot de lo que tenían (archivo, arte_aprobado, tarea, instalado,
+   *      filas de artes_tradicionales / imagenes_digitales y las tareas que las
+   *      referencian);
+   *   b) la reserva queda sin arte (archivo NULL, arte_aprobado '', tarea NULL,
+   *      instalado 0) y el motivo se guarda en comentario_rechazo; estatus,
+   *      imagen_testigo y fecha_testigo se conservan;
+   *   c) se borran sus filas por-arte;
+   *   d) se saca la reserva de ids_reservas de cada tarea; la tarea que queda
+   *      vacía se marca Cancelado + " (Cambio de Arte)" en descripcion (NO se
+   *      borra, a diferencia de Limpiar Arte);
+   *   e) historial tipo 'Arte' / accion 'Cambio de Arte' con detalles JSON
+   *      ({ reservaIds, motivo, previo, tareas }). Ese registro alimenta el badge
+   *      "Cambio de Arte" de getInventarioSinArte / getInventarioConArte.
+   * Todo dentro de una transacción. La cara regresa a "Subir Artes" y sigue el
+   * flujo normal (Asignar arte -> Revisión -> Impresión -> Recepción ->
+   * Instalación -> Testigo).
+   *
+   * Body: { reservaIds: number[], motivo: string (mínimo 3 caracteres) }
+   */
+  async cambioArte(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const { reservaIds: rawReservaIds, motivo: rawMotivo } = req.body;
+      const userId = req.user?.userId;
+      const userName = req.user?.nombre || 'Usuario';
+      const campanaId = parseInt(id);
+
+      const reservaIds: number[] = Array.isArray(rawReservaIds)
+        ? [...new Set<number>(rawReservaIds.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0))]
+        : [];
+      if (reservaIds.length === 0) {
+        res.status(400).json({ success: false, error: 'Se requiere un array de reservaIds' });
+        return;
+      }
+
+      const motivo = typeof rawMotivo === 'string' ? rawMotivo.trim() : '';
+      if (motivo.length < 3) {
+        res.status(400).json({ success: false, error: 'El motivo del cambio de arte es obligatorio (mínimo 3 caracteres)' });
+        return;
+      }
+      // comentario_rechazo es VARCHAR(255): se recorta para no tirar el UPDATE.
+      const motivoDb = motivo.slice(0, 255);
+
+      console.log('cambioArte - campana:', campanaId, 'reservaIds:', reservaIds);
+
+      // Expandir con las hermanas del mismo grupo_completo (mismo patrón que assignArte)
+      const placeholders = reservaIds.map(() => '?').join(',');
+      const grupos = await prisma.$queryRawUnsafe<{ grupo_completo_id: number }[]>(
+        `SELECT DISTINCT grupo_completo_id FROM reservas WHERE id IN (${placeholders}) AND grupo_completo_id IS NOT NULL`,
+        ...reservaIds
+      );
+      const grupoIds = grupos.map(g => Number(g.grupo_completo_id)).filter(n => Number.isFinite(n));
+      let allAffectedReservaIds: number[] = [...reservaIds];
+      if (grupoIds.length > 0) {
+        const grupoPlaceholders = grupoIds.map(() => '?').join(',');
+        const grupoReservas = await prisma.$queryRawUnsafe<{ id: number }[]>(
+          `SELECT id FROM reservas WHERE grupo_completo_id IN (${grupoPlaceholders})`,
+          ...grupoIds
+        );
+        allAffectedReservaIds = [...new Set([...allAffectedReservaIds, ...grupoReservas.map(r => Number(r.id))])];
+      }
+      const allPlaceholders = allAffectedReservaIds.map(() => '?').join(',');
+
+      // ref_id del historial de artes = id_propuesta de la cotización (igual que
+      // assignArte / updateArteStatus). Se resuelve antes de abrir la transacción.
+      const campana = await prisma.campania.findUnique({ where: { id: campanaId }, select: CAMPANIA_SAFE_SELECT });
+      if (!campana) {
+        res.status(404).json({ success: false, error: 'Campaña no encontrada' });
+        return;
+      }
+      const cotizacion = campana.cotizacion_id
+        ? await prisma.cotizacion.findUnique({ where: { id: campana.cotizacion_id } })
+        : null;
+      const propuestaId = cotizacion?.id_propuesta ?? null;
+      if (!propuestaId) {
+        console.warn(`cambioArte: campaña ${campanaId} sin id_propuesta; no se registrará historial (sin badge)`);
+      }
+
+      type ReservaPrevio = { id: number; archivo: string | null; arte_aprobado: string | null; tarea: string | null; instalado: number | boolean | null };
+      type ArtePrevio = { id_reserva: number; archivo: string | null; nombre_arte: string | null; spot: number | null };
+      type TareaRow = { id: number; tipo: string | null; estatus: string | null; descripcion: string | null; ids_reservas: string | null };
+
+      const resultado = await prisma.$transaction(async (tx) => {
+        // (a) Snapshot previo
+        const reservasPrevio = await tx.$queryRawUnsafe<ReservaPrevio[]>(
+          `SELECT id, archivo, arte_aprobado, tarea, instalado FROM reservas WHERE id IN (${allPlaceholders})`,
+          ...allAffectedReservaIds
+        );
+        if (reservasPrevio.length === 0) {
+          throw new Error('No se encontraron las reservas indicadas');
+        }
+        const artesTradPrevio = await tx.$queryRawUnsafe<ArtePrevio[]>(
+          `SELECT id_reserva, archivo, nombre_arte, spot FROM artes_tradicionales WHERE id_reserva IN (${allPlaceholders})`,
+          ...allAffectedReservaIds
+        );
+        const artesDigPrevio = await tx.$queryRawUnsafe<ArtePrevio[]>(
+          `SELECT id_reserva, archivo, nombre_arte, spot FROM imagenes_digitales WHERE id_reserva IN (${allPlaceholders})`,
+          ...allAffectedReservaIds
+        );
+        // Tareas de la campaña con reservas (mismo universo que Limpiar Arte)
+        const tareas = await tx.$queryRawUnsafe<TareaRow[]>(
+          `SELECT id, tipo, estatus, descripcion, ids_reservas FROM tareas WHERE campania_id = ? AND ids_reservas IS NOT NULL AND ids_reservas != ''`,
+          campanaId
+        );
+
+        // (b) La reserva vuelve a "sin arte"
+        await tx.$executeRawUnsafe(
+          `UPDATE reservas SET archivo = NULL, arte_aprobado = '', comentario_rechazo = ?, tarea = NULL, instalado = 0 WHERE id IN (${allPlaceholders})`,
+          motivoDb, ...allAffectedReservaIds
+        );
+
+        // (c) Filas por-arte (biblioteca_artes de la campaña NO se toca)
+        await tx.$executeRawUnsafe(`DELETE FROM artes_tradicionales WHERE id_reserva IN (${allPlaceholders})`, ...allAffectedReservaIds);
+        await tx.$executeRawUnsafe(`DELETE FROM imagenes_digitales WHERE id_reserva IN (${allPlaceholders})`, ...allAffectedReservaIds);
+
+        // (d) Sacar las reservas de las tareas que las referencian
+        const afectadasSet = new Set(allAffectedReservaIds);
+        const tareasAfectadas: Array<{ id: number; tipo: string | null; estatus_previo: string | null; ids_reservas_previo: string | null; ids_removidos: number[]; cancelada: boolean }> = [];
+        for (const tarea of tareas) {
+          // ids_reservas puede venir separado por coma o asterisco (igual que assignArte)
+          const tareaReservaIds = String(tarea.ids_reservas || '')
+            .replace(/\*/g, ',')
+            .split(',')
+            .map(s => parseInt(s.trim()))
+            .filter(n => !isNaN(n));
+          const removidos = tareaReservaIds.filter(n => afectadasSet.has(n));
+          if (removidos.length === 0) continue;
+          const restantes = tareaReservaIds.filter(n => !afectadasSet.has(n));
+          const quedaVacia = restantes.length === 0;
+          if (quedaVacia) {
+            // No se borra: queda Cancelado como rastro del flujo anterior.
+            const sufijo = ' (Cambio de Arte)';
+            const descripcionPrev = tarea.descripcion || '';
+            await tx.tareas.update({
+              where: { id: tarea.id },
+              data: {
+                ids_reservas: '',
+                estatus: 'Cancelado',
+                descripcion: descripcionPrev.endsWith(sufijo) ? descripcionPrev : `${descripcionPrev}${sufijo}`,
+              },
+            });
+          } else {
+            await tx.tareas.update({ where: { id: tarea.id }, data: { ids_reservas: restantes.join(',') } });
+          }
+          tareasAfectadas.push({
+            id: Number(tarea.id),
+            tipo: tarea.tipo,
+            estatus_previo: tarea.estatus,
+            ids_reservas_previo: tarea.ids_reservas,
+            ids_removidos: removidos,
+            cancelada: quedaVacia,
+          });
+        }
+
+        // (e) Historial con snapshot. `detalles` es JSON: el badge del gestor lo
+        // lee con JSON_EXTRACT(detalles, '$.reservaIds').
+        if (propuestaId) {
+          const previo = reservasPrevio.map(r => ({
+            id: Number(r.id),
+            archivo: r.archivo,
+            arte_aprobado: r.arte_aprobado,
+            tarea: r.tarea,
+            instalado: r.instalado ? 1 : 0,
+            artes_tradicionales: artesTradPrevio
+              .filter(a => Number(a.id_reserva) === Number(r.id))
+              .map(a => ({ archivo: a.archivo, nombre_arte: a.nombre_arte, spot: a.spot })),
+            imagenes_digitales: artesDigPrevio
+              .filter(a => Number(a.id_reserva) === Number(r.id))
+              .map(a => ({ archivo: a.archivo, nombre_arte: a.nombre_arte, spot: a.spot })),
+          }));
+          await tx.historial.create({
+            data: {
+              tipo: 'Arte',
+              ref_id: propuestaId,
+              accion: 'Cambio de Arte',
+              fecha_hora: new Date(),
+              usuario_id: userId ?? null,
+              detalles: JSON.stringify(serializeBigInt({
+                usuario: userName,
+                usuarioId: userId ?? null,
+                campaniaId: campanaId,
+                reservaIds: allAffectedReservaIds,
+                reservaIdsSolicitadas: reservaIds,
+                motivo,
+                previo,
+                tareas: tareasAfectadas,
+              })),
+            },
+          });
+        }
+
+        return { reservas: reservasPrevio.length, tareasActualizadas: tareasAfectadas.length };
+      }, { maxWait: 15000, timeout: 60000 });
+
+      res.json({ success: true, data: resultado });
+
+      // Mismos eventos que assignArte / updateArteStatus para refrescar pantallas abiertas
+      emitToCampana(campanaId, SOCKET_EVENTS.ARTE_SUBIDO, {
+        campanaId,
+        reservaIds: allAffectedReservaIds,
+        tipo: 'cambio_arte',
+        usuario: userName,
+      });
+      emitToCampana(campanaId, SOCKET_EVENTS.INVENTARIO_ACTUALIZADO, { campanaId });
+      emitToCampana(campanaId, SOCKET_EVENTS.TAREA_ACTUALIZADA, { campanaId, tipo: 'cambio_arte' });
+    } catch (error) {
+      console.error('Error en cambioArte:', error);
+      const message = error instanceof Error ? error.message : 'Error al aplicar el cambio de arte';
+      res.status(500).json({ success: false, error: message });
     }
   }
 
