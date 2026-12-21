@@ -1748,32 +1748,40 @@ export class NotificacionesController {
         return;
       }
 
-      // Guardar historial de aprobación (con usuarioRol para auditoria admin)
-      const propuestaId = parseInt(idquote);
-      if (!isNaN(propuestaId)) {
-        await logHistorial({
-          tipo: 'autorizacion_aprobacion',
-          refId: propuestaId,
-          accion: `Aprobación ${tipo.toUpperCase()} por ${userName}`,
-          usuario: userName,
-          usuarioId: userId,
-          usuarioRol: req.user?.rol,
-          origen: 'autorizacion',
-          extras: {
-            tipo: tipo.toUpperCase(),
-            carasAprobadas: result.carasAprobadas,
-            aprobadoPor: userName,
-          },
-        });
-
-        emitToAll(SOCKET_EVENTS.AUTORIZACION_APROBADA, { propuestaId, idquote });
-      }
-
+      // Jos 2026-12-17 (Asana 1221633948953924): responder primero; el historial
+      // y el socket se procesan en segundo plano para que el modal del director
+      // no se quede "trabado" esperando.
       res.json({
         success: true,
         message: `${result.carasAprobadas} circuito(s) aprobado(s) exitosamente`,
         data: result,
       });
+
+      const propuestaId = parseInt(idquote);
+      if (!isNaN(propuestaId)) {
+        setImmediate(async () => {
+          try {
+            // Guardar historial de aprobación (con usuarioRol para auditoria admin)
+            await logHistorial({
+              tipo: 'autorizacion_aprobacion',
+              refId: propuestaId,
+              accion: `Aprobación ${tipo.toUpperCase()} por ${userName}`,
+              usuario: userName,
+              usuarioId: userId,
+              usuarioRol: req.user?.rol,
+              origen: 'autorizacion',
+              extras: {
+                tipo: tipo.toUpperCase(),
+                carasAprobadas: result.carasAprobadas,
+                aprobadoPor: userName,
+              },
+            });
+            emitToAll(SOCKET_EVENTS.AUTORIZACION_APROBADA, { propuestaId, idquote });
+          } catch (e) {
+            console.error('[aprobarAutorizacion] post-proceso falló:', e);
+          }
+        });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al aprobar autorización';
       res.status(500).json({
@@ -2037,28 +2045,35 @@ export class NotificacionesController {
         return;
       }
 
-      // Guardar historial de rechazo (con usuarioRol para auditoria admin)
-      await logHistorial({
-        tipo: 'autorizacion_rechazo',
-        refId: propuestaId,
-        accion: `Rechazo ${tipoAutorizacion.toUpperCase()} por ${userName}`,
-        usuario: userName,
-        usuarioId: userId,
-        usuarioRol: req.user?.rol,
-        origen: 'autorizacion',
-        extras: {
-          tipo: tipoAutorizacion.toUpperCase(),
-          motivo: comentario,
-          rechazadoPor: userName,
-        },
-      });
-
-      // Emit socket event for real-time updates
-      emitToAll(SOCKET_EVENTS.AUTORIZACION_RECHAZADA, { propuestaId, idquote });
-
+      // Jos 2026-12-17 (Asana 1221633948953924): responder primero; historial y
+      // socket en segundo plano.
       res.json({
         success: true,
         message: 'Solicitud rechazada exitosamente',
+      });
+
+      setImmediate(async () => {
+        try {
+          // Guardar historial de rechazo (con usuarioRol para auditoria admin)
+          await logHistorial({
+            tipo: 'autorizacion_rechazo',
+            refId: propuestaId,
+            accion: `Rechazo ${tipoAutorizacion.toUpperCase()} por ${userName}`,
+            usuario: userName,
+            usuarioId: userId,
+            usuarioRol: req.user?.rol,
+            origen: 'autorizacion',
+            extras: {
+              tipo: tipoAutorizacion.toUpperCase(),
+              motivo: comentario,
+              rechazadoPor: userName,
+            },
+          });
+          // Emit socket event for real-time updates
+          emitToAll(SOCKET_EVENTS.AUTORIZACION_RECHAZADA, { propuestaId, idquote });
+        } catch (e) {
+          console.error('[rechazarAutorizacion] post-proceso falló:', e);
+        }
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al rechazar solicitud';

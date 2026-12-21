@@ -718,14 +718,10 @@ export async function verificarCarasPendientes(idquote: string): Promise<{
   pendientesDg: number[];
   pendientesDcm: number[];
 }> {
-  console.log('[verificarCarasPendientes] Buscando caras con idquote:', idquote);
-
   const caras = await prisma.solicitudCaras.findMany({
     where: { idquote },
     select: { id: true, autorizacion_dg: true, autorizacion_dcm: true }
   });
-
-  console.log('[verificarCarasPendientes] Caras encontradas:', caras);
 
   // [2026-08-11] IMPORTANTE: esta función es de SOLO LECTURA y se invoca en MUCHOS
   // flujos (abrir la solicitud, cambiar estatus, guardar, sockets, etc.). Antes tenía
@@ -1319,10 +1315,7 @@ export async function aprobarCaras(
       // Si DG acaba de aprobar y quedan pendientes DCM, crear tarea DCM
       if (tipoAutorizacion === 'dg' && pendientesDcm.length > 0) {
         console.log('[aprobarCaras] DG aprobó, creando tarea DCM para', pendientesDcm.length, 'circuito(s)');
-        const prop = await prisma.propuesta.findFirst({
-          where: { id: parseInt(propuestaId) },
-          select: { solicitud_id: true }
-        });
+        const prop = propParaSolicitud;
         if (prop) {
           await crearTareasAutorizacion(
             prop.solicitud_id,
@@ -1343,11 +1336,13 @@ export async function aprobarCaras(
     return { carasAprobadas: 0 };
   }
 
-  const propuesta = await prisma.propuesta.findFirst({
-    where: { id: parseInt(propuestaId) },
-    select: { solicitud_id: true }
-  });
-
+  // Jos 2026-12-17 (Asana 1221633948953924): las notificaciones al asesor y al
+  // gerente (tareas + sockets) corren después de responder. Antes el director
+  // esperaba 8-10 consultas que no cambian el resultado y el modal parecía
+  // trabado. Si algo falla aquí solo se registra en log (no afecta la aprobación).
+  const propuesta = propParaSolicitud;
+  setImmediate(async () => {
+   try {
   if (propuesta) {
     // Buscar la tarea de autorización original para saber quién la solicitó y el origen
     const tipoTareaAuth = tipoAutorizacion === 'dg' ? 'Autorización DG' : 'Autorización DCM';
@@ -1436,6 +1431,10 @@ export async function aprobarCaras(
       }
     }
   }
+   } catch (e) {
+     console.error('[aprobarCaras] post-proceso de notificaciones falló:', e);
+   }
+  });
 
   return { carasAprobadas: result.count };
 }
@@ -1491,6 +1490,10 @@ export async function rechazarSolicitud(
   // Crear notificación para quien solicitó la autorización (no necesariamente el creador de la solicitud)
   const tipoLabel = tipoAutorizacion === 'dg' ? 'Dirección General' : 'Dirección Comercial';
 
+  // Jos 2026-12-17 (Asana 1221633948953924): notificaciones en segundo plano
+  // (igual que en aprobarCaras) para responder rápido al director.
+  setImmediate(async () => {
+   try {
   // Buscar la tarea de autorización original para saber quién la solicitó y el origen
   const tareaOriginal = await prisma.tareas.findFirst({
     where: {
@@ -1576,6 +1579,10 @@ export async function rechazarSolicitud(
       }
     }
   }
+   } catch (e) {
+     console.error('[rechazarSolicitud] post-proceso de notificaciones falló:', e);
+   }
+  });
 
   return { carasRechazadas: updateResult.count };
 }
