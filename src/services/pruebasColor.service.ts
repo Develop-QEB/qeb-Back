@@ -193,7 +193,7 @@ export async function crearPruebaColor(input: CrearPruebaInput) {
   // guardó y no queremos regresar 500 al usuario por una tarea/historial
   // colgado. Cada uno tiene su propio try/catch para no cortar los otros.
   try {
-    const tareaId = await crearTareaRevisionArte(prueba.id, propuestaId, scId, sc.articulo || null, sc.formato || null, sc.ciudad || null, createdByNombre, createdBy, archivo, nombre_arte || null);
+    const tareaId = await crearTareaRevisionArte(prueba.id, propuestaId, scId, sc.articulo || null, sc.formato || null, sc.ciudad || null, createdByNombre, createdBy, archivo, nombre_arte || null, { tipo: prueba.tipo });
     // Jos 2026-11-27: enlaza la prueba a su tarea de Revisión activa para que
     // el front pueda agrupar (batch) y no se vean cards duplicadas.
     if (tareaId) {
@@ -340,7 +340,7 @@ export async function crearPruebaColorBatch(input: {
         createdBy,
         primero.archivo || '',
         primero.nombre_arte || null,
-        { pruebaIdsBatch: pruebasCreadas.map(p => p.id) },
+        { pruebaIdsBatch: pruebasCreadas.map(p => p.id), tipo },
       );
       // Jos 2026-11-27: enlaza las N pruebas del batch a la tarea compartida
       // para que el front las colapse en UNA sola card con N artes.
@@ -419,6 +419,7 @@ export async function reenviarPruebaRechazada(input: {
   archivo_data?: string | null;
   enlace_externo?: string | null;
   nombre_arte?: string | null;
+  formato?: string | null;
   notas?: string | null;
   // Jos 2026-12-15: nota de la corrección para Diseño. Se agrega a las notas
   // de la prueba y a la descripción/contenido de la nueva tarea de Revisión.
@@ -426,7 +427,7 @@ export async function reenviarPruebaRechazada(input: {
   userId: number;
   userNombre: string;
 }) {
-  const { pruebaId, archivo, archivo_data, enlace_externo, nombre_arte, notas, nota_correccion, userId, userNombre } = input;
+  const { pruebaId, archivo, archivo_data, enlace_externo, nombre_arte, formato, notas, nota_correccion, userId, userNombre } = input;
   // Jos 2026-12-15: ya no es obligatorio subir archivo o link. Si no viene
   // nada, se reenvía el arte actual de la prueba (p.ej. link del cliente ya
   // actualizado) y la nota le llega a Diseño.
@@ -448,6 +449,7 @@ export async function reenviarPruebaRechazada(input: {
       archivo_data: cambiaArte ? (archivo_data || null) : prueba.archivo_data,
       enlace_externo: cambiaArte ? (enlace_externo || null) : prueba.enlace_externo,
       nombre_arte: nombre_arte || prueba.nombre_arte,
+      formato: formato !== undefined ? ((formato || '').trim() || null) : prueba.formato,
       notas: notasConCorreccion(notas != null ? notas : prueba.notas, nota_correccion, userNombre),
       estatus: 'revision_artes',
     },
@@ -468,7 +470,7 @@ export async function reenviarPruebaRechazada(input: {
       userId,
       updated.archivo,
       updated.nombre_arte,
-      { notaCorreccion: (nota_correccion || '').trim() || null },
+      { notaCorreccion: (nota_correccion || '').trim() || null, tipo: prueba.tipo },
     );
     // Jos 2026-11-27: enlazar al reenviar — pero SOLO si la prueba no ya
     // pertenecía a un batch (tarea_revision_id del lote original). Si sí
@@ -626,6 +628,7 @@ export async function reenviarPruebasBatch(input: {
       pivot.nombre_arte || null,
       {
         pruebaIdsBatch: pruebasActualizadas.map(p => p.id),
+        tipo: (pivot && typeof pivot.tipo === 'string') ? pivot.tipo : null,
         // Jos 2026-12-15: notas de la corrección (una por arte) para Diseño.
         notaCorreccion: items
           .filter(it => (it.nota_correccion || '').trim())
@@ -836,6 +839,35 @@ async function resolverPlazaCircuito(scId: number, ciudadFallback: string | null
 // llegan N, usa `pruebaColorIds` array + `pruebaColorId = ids[0]` (compat
 // con queries existentes que solo esperan singular). Se devuelve el id
 // de la tarea creada para que el caller pueda devolverlo al front.
+// Jos 2026-12-17 (Asana 1216760439486661): en el listado de tareas el título
+// de la Revisión debe decir solo "Revisión anticipada" / "Prueba de color" +
+// cliente + nombre de campaña (antes "Revisión de N artes - Propuesta #id";
+// el #propuesta ya sale aparte en el renglón). Cliente con el mismo COALESCE
+// que usa el listado de tareas (T2_U_Marca > T0_U_Cliente > razón social).
+async function tituloTareaRevision(tipo: string | null | undefined, propuestaId: number): Promise<string> {
+  const etiqueta = tipo === 'revision_anticipada' ? 'Revisión anticipada' : 'Prueba de color';
+  try {
+    const rows = await prisma.$queryRaw<{ cliente_nombre: string | null; nombre_campania: string | null }[]>`
+      SELECT
+        COALESCE(
+          NULLIF(NULLIF(cl.T2_U_Marca, ''), 'Marca'),
+          NULLIF(NULLIF(cl.T0_U_Cliente, ''), 'Cliente'),
+          NULLIF(s.razon_social, '')
+        ) AS cliente_nombre,
+        (SELECT ct.nombre_campania FROM cotizacion ct WHERE ct.id_propuesta = s.id ORDER BY ct.id DESC LIMIT 1) AS nombre_campania
+      FROM solicitud s
+      LEFT JOIN cliente cl ON cl.CUIC = CAST(s.cuic AS UNSIGNED)
+      WHERE s.id = ${propuestaId}
+      LIMIT 1`;
+    const r = rows[0];
+    const partes = [etiqueta, (r?.cliente_nombre || '').trim(), (r?.nombre_campania || '').trim()].filter(Boolean);
+    return partes.length > 1 ? partes.join(' - ') : `${etiqueta} - Propuesta #${propuestaId}`;
+  } catch (e) {
+    console.error('[pruebasColor] tituloTareaRevision falló:', e);
+    return `${etiqueta} - Propuesta #${propuestaId}`;
+  }
+}
+
 async function crearTareaRevisionArte(
   pruebaId: number,
   propuestaId: number,
@@ -847,7 +879,7 @@ async function crearTareaRevisionArte(
   solicitanteId: number,
   arteUrl: string,
   nombreArte: string | null,
-  extras?: { pruebaIdsBatch?: number[]; notaCorreccion?: string | null },
+  extras?: { pruebaIdsBatch?: number[]; notaCorreccion?: string | null; tipo?: string | null },
 ): Promise<number | null> {
   const usuariosDiseno = await prisma.usuario.findMany({
     where: {
@@ -866,9 +898,10 @@ async function crearTareaRevisionArte(
     return null;
   }
 
-  // Responsable = primer Coordinador de Diseño; si no hay, primer Diseñador.
-  const coordinador = usuariosDiseno.find(u => u.user_role === 'Coordinador de Diseño' || u.user_role === 'Coordinador de Diseno');
-  const responsable = coordinador || usuariosDiseno[0];
+  // Jos 2026-12-17 (Asana 1216760439486661): el responsable ya no es el
+  // Coordinador de Diseño sino quien solicitó (sale como "Creador" en el
+  // listado); Diseño queda solo en asignado. Antes salía dos veces la misma
+  // persona en el renglón de la tarea.
 
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now); fechaFin.setDate(fechaFin.getDate() + 3);
@@ -898,6 +931,7 @@ async function crearTareaRevisionArte(
   // Jos 2026-12-15: nota que escribió el asesor al reenviar desde Corrección.
   const notaCorreccion = (extras?.notaCorreccion || '').trim() || null;
   const descripcion = notaCorreccion ? `${descripcionBase} Nota de la corrección: ${notaCorreccion}` : descripcionBase;
+  const titulo = await tituloTareaRevision(extras?.tipo, propuestaId);
 
   const contenidoJson = {
     // pruebaColorId singular = primer id del batch (o el único cuando N=1).
@@ -918,13 +952,11 @@ async function crearTareaRevisionArte(
   const tarea = await prisma.tareas.create({
     data: {
       tipo: 'Revisión de artes',
-      titulo: esBatch
-        ? `Revisión de ${nTotal} artes - Propuesta #${propuestaId}`
-        : `Revisión de arte para prueba de color - Propuesta #${propuestaId}`,
+      titulo,
       descripcion,
       estatus: 'Pendiente',
-      id_responsable: responsable.id,
-      responsable: responsable.nombre,
+      id_responsable: solicitanteId,
+      responsable: solicitanteNombre,
       id_solicitud: '',
       id_propuesta: String(propuestaId),
       // Feedback Jos 2026-10-02: mientras es propuesta la tarea no se
@@ -942,7 +974,8 @@ async function crearTareaRevisionArte(
     },
   });
   // Jos 2026-12-17 (Asana 1216760439486661): correo a Diseño por la Revisión.
-  void enviarCorreoTareaAsignada(tarea.id).catch(e => console.error('[pruebasColor] correo Revisión falló:', e));
+  // El solicitante es responsable solo para el listado: el correo va a Diseño.
+  void enviarCorreoTareaAsignada(tarea.id, { excluirUsuarioId: solicitanteId }).catch(e => console.error('[pruebasColor] correo Revisión falló:', e));
   return tarea.id;
 }
 
@@ -2339,6 +2372,10 @@ export interface CrearSolicitudCarpetasInput {
       archivo: string;
       archivo_data?: string | null;
       nombre_arte: string;
+      // Jos 2026-12-17: formato opcional del arte (mixtos digitales) y archivo
+      // de referencia (solo visible en revisión/seguimiento/corrección).
+      formato?: string | null;
+      referencia?: string | null;
     }>;
   }>;
 }
@@ -2442,7 +2479,7 @@ export async function crearPruebaColorSolicitudCarpetas(
       // enlace del cliente de la carpeta como enlace_externo (igual que la
       // prueba "enlace"), respetando el nombre que capturó el usuario. Antes
       // el front los descartaba y solo quedaba la prueba "Enlace del cliente".
-      const artesACrear: Array<{ archivo: string; archivo_data: string | null; nombre_arte: string; enlace_externo: string | null }> =
+      const artesACrear: Array<{ archivo: string; archivo_data: string | null; nombre_arte: string; enlace_externo: string | null; formato: string | null; referencia: string | null }> =
         c.artes.length > 0
           ? c.artes.map(a => {
               const archivo = (a.archivo || '').trim();
@@ -2451,9 +2488,11 @@ export async function crearPruebaColorSolicitudCarpetas(
                 archivo_data: archivo ? (a.archivo_data || null) : null,
                 nombre_arte: a.nombre_arte.trim(),
                 enlace_externo: archivo ? null : (enlaceCliente || null),
+                formato: (a.formato || '').trim() || null,
+                referencia: (a.referencia || '').trim() || null,
               };
             })
-          : [{ archivo: '', archivo_data: null, nombre_arte: 'Enlace del cliente', enlace_externo: enlaceCliente || null }];
+          : [{ archivo: '', archivo_data: null, nombre_arte: 'Enlace del cliente', enlace_externo: enlaceCliente || null, formato: null, referencia: null }];
       for (const a of artesACrear) {
         const prueba = await tx.pruebas_color.create({
           data: {
@@ -2468,6 +2507,8 @@ export async function crearPruebaColorSolicitudCarpetas(
             // prueba "enlace" de una carpeta sin artes lo trae (2026-12-15).
             enlace_externo: a.enlace_externo,
             nombre_arte: a.nombre_arte,
+            formato: a.formato,
+            referencia: a.referencia,
             notas: input.notas || null,
             estatus: 'revision_artes',
             tipo,
@@ -2519,6 +2560,7 @@ export async function crearPruebaColorSolicitudCarpetas(
       resumenCarpetas: detalleCarpetas,
       totalCarpetas,
       totalArtes,
+      tipo,
     });
   } catch (e) {
     console.error('[pruebasColor.crearSolicitudCarpetas] crear tarea revision multi-carpeta falló:', e);
@@ -2593,6 +2635,7 @@ async function crearTareaRevisionArteMultiCarpeta(opts: {
   resumenCarpetas: string;
   totalCarpetas: number;
   totalArtes: number;
+  tipo: string | null;
 }): Promise<number | null> {
   const usuariosDiseno = await prisma.usuario.findMany({
     where: {
@@ -2610,11 +2653,11 @@ async function crearTareaRevisionArteMultiCarpeta(opts: {
     console.warn('[pruebasColor] Sin usuarios de Diseño configurados — solicitud multi-carpeta guardada sin tarea.');
     return null;
   }
-  const coordinador = usuariosDiseno.find(u => u.user_role === 'Coordinador de Diseño' || u.user_role === 'Coordinador de Diseno');
-  const responsable = coordinador || usuariosDiseno[0];
-
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now); fechaFin.setDate(fechaFin.getDate() + 3);
+  // Jos 2026-12-17 (Asana 1216760439486661): título corto + responsable =
+  // solicitante (ver crearTareaRevisionArte).
+  const titulo = await tituloTareaRevision(opts.tipo, opts.propuestaId);
 
   const detalleCircuito = [opts.articuloPrimario, opts.formatoPrimario, opts.ciudadPrimario].filter(Boolean).join(' · ') || `#${opts.scPrimario}`;
   const descripcion = [
@@ -2638,11 +2681,11 @@ async function crearTareaRevisionArteMultiCarpeta(opts: {
   const tarea = await prisma.tareas.create({
     data: {
       tipo: 'Revisión de artes',
-      titulo: `Revisión de ${opts.totalArtes} arte${opts.totalArtes === 1 ? '' : 's'} (${opts.totalCarpetas} artículo${opts.totalCarpetas === 1 ? '' : 's'}) - Propuesta #${opts.propuestaId}`,
+      titulo,
       descripcion,
       estatus: 'Pendiente',
-      id_responsable: responsable.id,
-      responsable: responsable.nombre,
+      id_responsable: opts.solicitanteId,
+      responsable: opts.solicitanteNombre,
       id_solicitud: '',
       id_propuesta: String(opts.propuestaId),
       campania_id: null,
@@ -2659,7 +2702,7 @@ async function crearTareaRevisionArteMultiCarpeta(opts: {
   // revisor; no existe columna propia en el modelo de tareas.
   void detalleCircuito;
   // Jos 2026-12-17 (Asana 1216760439486661): correo a Diseño por la Revisión.
-  void enviarCorreoTareaAsignada(tarea.id).catch(e => console.error('[pruebasColor] correo Revisión (carpetas) falló:', e));
+  void enviarCorreoTareaAsignada(tarea.id, { excluirUsuarioId: opts.solicitanteId }).catch(e => console.error('[pruebasColor] correo Revisión (carpetas) falló:', e));
   return tarea.id;
 }
 
@@ -2685,6 +2728,8 @@ export async function listarCarpetasPorPropuesta(
     archivo: string;
     enlace_externo: string | null;
     nombre_arte: string | null;
+    formato: string | null;
+    referencia: string | null;
     estatus: string;
     version: number;
   }>;
@@ -2707,7 +2752,7 @@ export async function listarCarpetasPorPropuesta(
     prisma.pruebas_color.findMany({
       where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
       orderBy: { version: 'asc' },
-      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, estatus: true, version: true },
+      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, formato: true, referencia: true, estatus: true, version: true },
     }),
   ]);
 
@@ -2741,6 +2786,8 @@ export async function listarCarpetasPorPropuesta(
       archivo: p.archivo,
       enlace_externo: p.enlace_externo,
       nombre_arte: p.nombre_arte,
+      formato: p.formato,
+      referencia: p.referencia,
       estatus: p.estatus,
       version: p.version,
     })),
@@ -2814,7 +2861,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
   tarea_revision_id: number | null;
   estatus: string;
   sc_ids: number[];
-  pruebas: Array<{ id: number; archivo: string; enlace_externo: string | null; nombre_arte: string | null; estatus: string; version: number }>;
+  pruebas: Array<{ id: number; archivo: string; enlace_externo: string | null; nombre_arte: string | null; formato: string | null; referencia: string | null; estatus: string; version: number }>;
 }>> {
   const carpetas = await prisma.prueba_color_carpeta.findMany({
     where: { tarea_revision_id: tareaId, deleted_at: null },
@@ -2831,7 +2878,7 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
     prisma.pruebas_color.findMany({
       where: { carpeta_id: { in: carpetaIds }, deleted_at: null },
       orderBy: { version: 'asc' },
-      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, estatus: true, version: true },
+      select: { id: true, carpeta_id: true, archivo: true, enlace_externo: true, nombre_arte: true, formato: true, referencia: true, estatus: true, version: true },
     }),
   ]);
 
@@ -2864,8 +2911,183 @@ export async function listarCarpetasPorTarea(tareaId: number): Promise<Array<{
       archivo: p.archivo,
       enlace_externo: p.enlace_externo,
       nombre_arte: p.nombre_arte,
+      formato: p.formato,
+      referencia: p.referencia,
       estatus: p.estatus,
       version: p.version,
     })),
   }));
+}
+
+// Jos 2026-12-17 (Asana 1216760439486661): Diseño (o el solicitante) agrega un
+// arte a una carpeta mientras la Revisión sigue abierta. El arte nace pendiente
+// (revision_artes), se suma a contenido.pruebaColorIds de la misma tarea y hay
+// que aprobarlo o rechazarlo antes de finalizar. created_by se conserva como el
+// solicitante de la carpeta para que Corrección/Seguimiento le lleguen a él.
+export async function agregarArteACarpeta(input: {
+  carpetaId: number;
+  archivo: string;
+  archivo_data?: string | null;
+  enlace_externo?: string | null;
+  nombre_arte: string;
+  formato?: string | null;
+  referencia?: string | null;
+  userId: number;
+  userNombre: string;
+}): Promise<{ id: number; version: number; tarea_revision_id: number | null }> {
+  const { carpetaId, userId, userNombre } = input;
+  const carpeta = await prisma.prueba_color_carpeta.findFirst({ where: { id: carpetaId, deleted_at: null } });
+  if (!carpeta) throw new Error('Carpeta no encontrada');
+  const nombreArte = (input.nombre_arte || '').trim();
+  const archivo = (input.archivo || '').trim();
+  if (!nombreArte && !archivo) throw new Error('Indica el nombre del arte o sube un archivo');
+
+  let tarea: { id: number; estatus: string | null; contenido: string | null } | null = null;
+  if (carpeta.tarea_revision_id) {
+    tarea = await prisma.tareas.findUnique({
+      where: { id: carpeta.tarea_revision_id },
+      select: { id: true, estatus: true, contenido: true },
+    });
+    const estatusBajo = String(tarea?.estatus || '').toLowerCase();
+    if (!tarea || ['atendido', 'rechazado', 'finalizada', 'finalizado', 'cerrada', 'cerrado', 'cancelado'].includes(estatusBajo)) {
+      throw new Error('La revisión de esta carpeta ya está cerrada; pide un reenvío o una solicitud nueva');
+    }
+  }
+
+  const circuitos = await prisma.prueba_color_carpeta_circuito.findMany({
+    where: { carpeta_id: carpetaId },
+    select: { sc_id: true },
+    orderBy: { sc_id: 'asc' },
+  });
+  const scRepresentativo = circuitos[0]?.sc_id;
+  if (!scRepresentativo) throw new Error('La carpeta no tiene circuitos');
+  const hermanas = await prisma.pruebas_color.findMany({
+    where: { carpeta_id: carpetaId, deleted_at: null },
+    select: { id: true, version: true, campania_id: true },
+  });
+  const version = hermanas.reduce((m, p) => Math.max(m, p.version), 0) + 1;
+  const campaniaId = hermanas.find(p => p.campania_id != null)?.campania_id ?? await resolverCampaniaIdDePropuesta(carpeta.propuesta_id);
+  const enlace = (input.enlace_externo || '').trim() || (archivo ? null : (carpeta.enlace_cliente || null));
+
+  const prueba = await prisma.pruebas_color.create({
+    data: {
+      propuesta_id: carpeta.propuesta_id,
+      sc_id: scRepresentativo,
+      campania_id: campaniaId,
+      reserva_id: null,
+      archivo,
+      archivo_data: archivo ? (input.archivo_data || null) : null,
+      enlace_externo: enlace,
+      nombre_arte: nombreArte || `Arte v${version}`,
+      formato: (input.formato || '').trim() || null,
+      referencia: (input.referencia || '').trim() || null,
+      notas: `Agregado por ${userNombre} durante la revisión.`,
+      estatus: 'revision_artes',
+      tipo: carpeta.tipo,
+      version,
+      carpeta_id: carpeta.id,
+      tarea_revision_id: carpeta.tarea_revision_id,
+      created_by: carpeta.created_by,
+      created_by_nombre: carpeta.created_by_nombre,
+    },
+    select: { id: true },
+  });
+
+  if (tarea) {
+    try {
+      const contenido: Record<string, unknown> = (() => {
+        try { return tarea!.contenido ? (JSON.parse(tarea!.contenido) as Record<string, unknown>) : {}; } catch { return {}; }
+      })();
+      const idsPrevios: number[] = Array.isArray(contenido.pruebaColorIds)
+        ? (contenido.pruebaColorIds as unknown[]).map(v => Number(v)).filter(n => Number.isFinite(n) && n > 0)
+        : (Number(contenido.pruebaColorId) > 0 ? [Number(contenido.pruebaColorId)] : []);
+      if (!idsPrevios.includes(prueba.id)) idsPrevios.push(prueba.id);
+      contenido.pruebaColorIds = idsPrevios;
+      if (!contenido.pruebaColorId) contenido.pruebaColorId = idsPrevios[0];
+      await prisma.tareas.update({ where: { id: tarea.id }, data: { contenido: JSON.stringify(contenido) } });
+    } catch (e) {
+      console.error('[pruebasColor.agregarArteACarpeta] no se pudo ligar el arte a la tarea:', e);
+    }
+  }
+
+  try {
+    await logHistorial({
+      tipo: 'Propuesta',
+      refId: carpeta.propuesta_id,
+      accion: `Agregó el arte "${nombreArte || `v${version}`}" (v${version}) a la carpeta ${carpeta.nombre_articulo} durante la revisión`,
+      usuario: userNombre,
+      usuarioId: userId,
+      origen: 'pruebas_color',
+      extras: { pruebaId: prueba.id, carpetaId: carpeta.id, tareaRevisionId: carpeta.tarea_revision_id, formato: (input.formato || '').trim() || null },
+    });
+  } catch (e) {
+    console.error('[pruebasColor.agregarArteACarpeta] logHistorial falló:', e);
+  }
+
+  return { id: prueba.id, version, tarea_revision_id: carpeta.tarea_revision_id };
+}
+
+// Jos 2026-12-17 (Asana 1216760439486661): editar un arte que sigue pendiente
+// de revisión (nombre, formato, enlace, referencia y/o reemplazar el archivo)
+// sin cambiar versión ni estatus. Lo usa Diseño desde la tarea de Revisión; el
+// creador y los administradores también pueden.
+export async function editarArtePrueba(input: {
+  pruebaId: number;
+  nombre_arte?: string | null;
+  formato?: string | null;
+  enlace_externo?: string | null;
+  referencia?: string | null;
+  archivo?: string | null;
+  archivo_data?: string | null;
+  userId: number;
+  userNombre: string;
+  puedeEditarCualquiera: boolean;
+}) {
+  const prueba = await prisma.pruebas_color.findFirst({ where: { id: input.pruebaId, deleted_at: null } });
+  if (!prueba) throw new Error('Prueba no encontrada');
+  if (!input.puedeEditarCualquiera && prueba.created_by !== input.userId) throw new Error('No tienes permiso para editar este arte');
+  if (prueba.estatus !== 'revision_artes' && prueba.estatus !== 'solicitada') {
+    throw new Error(`Solo se puede editar un arte pendiente de revisión (estatus actual: ${prueba.estatus})`);
+  }
+
+  const data: { nombre_arte?: string; formato?: string | null; enlace_externo?: string | null; referencia?: string | null; archivo?: string; archivo_data?: string | null } = {};
+  const cambios: string[] = [];
+  if (input.nombre_arte !== undefined) {
+    const n = (input.nombre_arte || '').trim();
+    if (!n) throw new Error('El nombre del arte no puede quedar vacío');
+    if (n !== (prueba.nombre_arte || '')) { data.nombre_arte = n; cambios.push(`nombre "${prueba.nombre_arte || ''}" a "${n}"`); }
+  }
+  if (input.formato !== undefined) {
+    const f = (input.formato || '').trim() || null;
+    if (f !== (prueba.formato || null)) { data.formato = f; cambios.push(`formato "${prueba.formato || ''}" a "${f || ''}"`); }
+  }
+  if (input.enlace_externo !== undefined) {
+    const e = (input.enlace_externo || '').trim() || null;
+    if (e !== (prueba.enlace_externo || null)) { data.enlace_externo = e; cambios.push('enlace'); }
+  }
+  if (input.referencia !== undefined) {
+    const r = (input.referencia || '').trim() || null;
+    if (r !== (prueba.referencia || null)) { data.referencia = r; cambios.push(r ? 'referencia adjunta' : 'referencia quitada'); }
+  }
+  if (input.archivo !== undefined) {
+    const a = (input.archivo || '').trim();
+    if (a && a !== prueba.archivo) { data.archivo = a; data.archivo_data = input.archivo_data || null; cambios.push('archivo reemplazado'); }
+  }
+  if (cambios.length === 0) return prueba;
+
+  const updated = await prisma.pruebas_color.update({ where: { id: prueba.id }, data });
+  try {
+    await logHistorial({
+      tipo: 'Propuesta',
+      refId: prueba.propuesta_id,
+      accion: `Editó el arte "${updated.nombre_arte || `#${prueba.id}`}" (v${prueba.version}) en revisión: ${cambios.join(', ')}`,
+      usuario: input.userNombre,
+      usuarioId: input.userId,
+      origen: 'pruebas_color',
+      extras: { pruebaId: prueba.id, carpetaId: prueba.carpeta_id, tareaRevisionId: prueba.tarea_revision_id, cambios },
+    });
+  } catch (e) {
+    console.error('[pruebasColor.editarArtePrueba] logHistorial falló:', e);
+  }
+  return updated;
 }

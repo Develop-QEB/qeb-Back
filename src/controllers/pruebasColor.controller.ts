@@ -18,6 +18,8 @@ import {
   resolverTareaAsociada,
   reenviarPruebaRechazada,
   reenviarPruebasBatch,
+  agregarArteACarpeta,
+  editarArtePrueba,
   esTipoPruebaValido,
   EstatusPruebaColor,
   TipoPrueba,
@@ -354,11 +356,12 @@ export async function reenviar(req: AuthRequest, res: Response): Promise<void> {
       res.status(400).json({ success: false, error: 'id de prueba invalido' });
       return;
     }
-    const { archivo, archivo_data, enlace_externo, nombre_arte, notas, nota_correccion } = req.body as {
+    const { archivo, archivo_data, enlace_externo, nombre_arte, formato, notas, nota_correccion } = req.body as {
       archivo?: string;
       archivo_data?: string;
       enlace_externo?: string;
       nombre_arte?: string;
+      formato?: string | null;
       notas?: string;
       nota_correccion?: string;
     };
@@ -373,6 +376,7 @@ export async function reenviar(req: AuthRequest, res: Response): Promise<void> {
       archivo_data: archivo_data || null,
       enlace_externo: enlaceLimpio || null,
       nombre_arte: nombre_arte != null ? String(nombre_arte).trim() : undefined,
+      formato: formato !== undefined ? (formato == null ? null : String(formato)) : undefined,
       notas: notas != null ? String(notas) : undefined,
       nota_correccion: nota_correccion != null ? String(nota_correccion) : null,
       userId,
@@ -459,6 +463,8 @@ export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): P
           archivo?: string;
           archivo_data?: string | null;
           nombre_arte?: string;
+          formato?: string | null;
+          referencia?: string | null;
         }>;
       }>;
     };
@@ -493,7 +499,10 @@ export async function crearSolicitudCarpetas(req: AuthRequest, res: Response): P
         // archivo) también es una versión; el service le pone el enlace del
         // cliente de la carpeta. Lo único obligatorio es el nombre.
         if (!nombreArte) throw new Error(`carpetas[${i}].artes[${j}].nombre_arte requerido`);
-        return { archivo, archivo_data: archivo ? (a.archivo_data || null) : null, nombre_arte: nombreArte };
+        // Jos 2026-12-17 (Asana 1216760439486661): formato y referencia opcionales por arte.
+        const formato = typeof a.formato === 'string' ? (a.formato.trim() || null) : null;
+        const referencia = typeof a.referencia === 'string' ? (a.referencia.trim() || null) : null;
+        return { archivo, archivo_data: archivo ? (a.archivo_data || null) : null, nombre_arte: nombreArte, formato, referencia };
       });
       return {
         nombre_articulo: nombre,
@@ -620,5 +629,100 @@ export async function listarCarpetasDeTarea(req: AuthRequest, res: Response): Pr
     console.error('Error listar carpetas de tarea:', error);
     const message = error instanceof Error ? error.message : 'Error al listar carpetas de tarea';
     res.status(500).json({ success: false, error: message });
+  }
+}
+
+// Jos 2026-12-17 (Asana 1216760439486661): Diseño agrega un arte a una carpeta
+// desde la tarea de Revisión (también puede el solicitante). El arte queda
+// pendiente dentro de la misma tarea y debe aprobarse o rechazarse.
+export async function agregarArteCarpeta(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const rol = req.user?.rol;
+    const userId = req.user?.userId;
+    const userNombre = req.user?.nombre || 'Usuario';
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+    if (!puedeRevisarPruebaColor(rol) && !puedeCrearPruebaColor(rol)) {
+      res.status(403).json({ success: false, error: 'No tienes permiso para agregar artes a esta revisión' });
+      return;
+    }
+    const carpetaId = Number(req.params.id);
+    if (!Number.isFinite(carpetaId) || carpetaId <= 0) { res.status(400).json({ success: false, error: 'id de carpeta invalido' }); return; }
+
+    const { archivo, archivo_data, enlace_externo, nombre_arte, formato, referencia } = req.body as {
+      archivo?: string;
+      archivo_data?: string | null;
+      enlace_externo?: string | null;
+      nombre_arte?: string;
+      formato?: string | null;
+      referencia?: string | null;
+    };
+    const data = await agregarArteACarpeta({
+      carpetaId,
+      archivo: typeof archivo === 'string' ? archivo.trim() : '',
+      archivo_data: archivo_data || null,
+      enlace_externo: typeof enlace_externo === 'string' ? enlace_externo.trim() : null,
+      nombre_arte: typeof nombre_arte === 'string' ? nombre_arte.trim() : '',
+      formato: typeof formato === 'string' ? formato : null,
+      referencia: typeof referencia === 'string' ? referencia : null,
+      userId,
+      userNombre,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (error) {
+    console.error('Error agregar arte a carpeta:', error);
+    if (esErrorInterno(error)) {
+      res.status(500).json({ success: false, error: 'Error interno al agregar el arte. Inténtalo de nuevo; si persiste, repórtalo a sistemas.' });
+      return;
+    }
+    const message = error instanceof Error ? error.message : 'Error al agregar el arte';
+    res.status(400).json({ success: false, error: message });
+  }
+}
+
+// Jos 2026-12-17 (Asana 1216760439486661): editar un arte pendiente (nombre,
+// formato, enlace, referencia, reemplazar archivo). Diseño y administradores
+// editan cualquiera; los demás solo los que ellos crearon.
+export async function editarArte(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    const rol = req.user?.rol;
+    const userId = req.user?.userId;
+    const userNombre = req.user?.nombre || 'Usuario';
+    if (!userId) { res.status(401).json({ success: false, error: 'No autenticado' }); return; }
+    if (!puedeRevisarPruebaColor(rol) && !puedeCrearPruebaColor(rol)) {
+      res.status(403).json({ success: false, error: 'No tienes permiso para editar artes' });
+      return;
+    }
+    const pruebaId = Number(req.params.id);
+    if (!Number.isFinite(pruebaId) || pruebaId <= 0) { res.status(400).json({ success: false, error: 'id de prueba invalido' }); return; }
+
+    const { archivo, archivo_data, enlace_externo, nombre_arte, formato, referencia } = req.body as {
+      archivo?: string | null;
+      archivo_data?: string | null;
+      enlace_externo?: string | null;
+      nombre_arte?: string | null;
+      formato?: string | null;
+      referencia?: string | null;
+    };
+    const data = await editarArtePrueba({
+      pruebaId,
+      nombre_arte: nombre_arte !== undefined ? (nombre_arte == null ? '' : String(nombre_arte)) : undefined,
+      formato: formato !== undefined ? (formato == null ? null : String(formato)) : undefined,
+      enlace_externo: enlace_externo !== undefined ? (enlace_externo == null ? null : String(enlace_externo)) : undefined,
+      referencia: referencia !== undefined ? (referencia == null ? null : String(referencia)) : undefined,
+      archivo: archivo !== undefined ? (archivo == null ? '' : String(archivo)) : undefined,
+      archivo_data: archivo_data || null,
+      userId,
+      userNombre,
+      puedeEditarCualquiera: puedeRevisarPruebaColor(rol),
+    });
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error editar arte:', error);
+    if (esErrorInterno(error)) {
+      res.status(500).json({ success: false, error: 'Error interno al editar el arte. Inténtalo de nuevo; si persiste, repórtalo a sistemas.' });
+      return;
+    }
+    const message = error instanceof Error ? error.message : 'Error al editar el arte';
+    res.status(400).json({ success: false, error: message });
   }
 }

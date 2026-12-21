@@ -15,6 +15,8 @@ import {
   resolverTarea,
   reenviar,
   reenviarBatch,
+  agregarArteCarpeta,
+  editarArte,
 } from '../controllers/pruebasColor.controller';
 
 const router = Router();
@@ -36,7 +38,12 @@ router.get('/carpetas', listarCarpetas);
 router.get('/carpetas/por-tarea/:tareaId', listarCarpetasDeTarea);
 router.patch('/carpetas/:id/enlace-cliente', actualizarEnlaceCliente);
 router.patch('/carpetas/:id/enlace-interno', actualizarEnlaceInterno);
+// Jos 2026-12-17 (Asana 1216760439486661): Diseño agrega artes a una carpeta
+// desde la tarea de Revisión, y edita un arte pendiente (nombre, formato,
+// enlace, referencia, archivo).
+router.post('/carpetas/:id/artes', agregarArteCarpeta);
 router.patch('/:id/estatus', actualizarEstatus);
+router.patch('/:id', editarArte);
 router.delete('/:id', eliminar);
 
 // Tareas asociadas a una prueba — se consumen desde la ventana del modal.
