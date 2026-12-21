@@ -419,6 +419,15 @@ model pruebas_color {
   // El analista puede subir archivo Y pegar link; al menos uno debe existir.
   enlace_externo    String?   @db.VarChar(1000)
   nombre_arte       String?   @db.VarChar(255)
+  // Jos 2026-12-17 (Asana 1216760439486661): formato opcional por arte (p.ej.
+  // "Parabús + Columna" en digitales mixtos) y archivo de referencia que se
+  // adjunta al arte (solo se muestra en las tareas de revisión, seguimiento y
+  // corrección; a biblioteca sigue llegando únicamente `archivo`). Columnas
+  // creadas en stage el 2026-12-21; en dev/release/main hace falta:
+  //   ALTER TABLE pruebas_color ADD COLUMN formato VARCHAR(255) NULL,
+  //     ADD COLUMN referencia VARCHAR(1000) NULL;
+  formato           String?   @db.VarChar(255)
+  referencia        String?   @db.VarChar(1000)
   notas             String?   @db.Text
   // estatus: 'solicitada' | 'enviada_proveedor' | 'aprobada' | 'rechazada'
   estatus           String    @default("solicitada") @db.VarChar(50)
