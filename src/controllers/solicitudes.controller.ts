@@ -770,6 +770,9 @@ export class SolicitudesController {
           const propuestaIdFila = propuestaIdPorSolicitud.get(s.id);
           return {
             ...s,
+            // Jos 2026-12-17 (Asana 1216760439486661): la propuesta de la solicitud
+            // (mismo id) para abrir la Revisión Anticipada desde Solicitudes.
+            propuesta_id: propuestaIdFila ?? null,
             autorizacion_resumen: (propuestaIdFila && resumenAutMap.get(propuestaIdFila)) || null,
             ...(includeCambios ? {
               cambios: unirCambios(cambiosEstatusMap.get(s.id), propuestaIdFila ? cambiosAutMap.get(propuestaIdFila) : null),
