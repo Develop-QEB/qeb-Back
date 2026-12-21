@@ -177,7 +177,8 @@ export class NotificacionesController {
       if (userRole === 'Diseñadores' || userRole === 'Coordinador de Diseño') {
         const disenoWhitelist = {
           OR: [
-            { tipo: { in: ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección'] } },
+            // Jos 2026-12-17 (Asana 1221633948953921): la Corrección ya no es de Diseño.
+            { tipo: { in: ['Revision de artes', 'Revisión de artes'] } },
             {
               AND: [
                 { tipo: 'Notificación' },
@@ -1273,7 +1274,8 @@ export class NotificacionesController {
       if (userRole === 'Diseñadores' || userRole === 'Coordinador de Diseño') {
         const disenoWhitelist = {
           OR: [
-            { tipo: { in: ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección'] } },
+            // Jos 2026-12-17 (Asana 1221633948953921): la Corrección ya no es de Diseño.
+            { tipo: { in: ['Revision de artes', 'Revisión de artes'] } },
             {
               AND: [
                 { tipo: 'Notificación' },

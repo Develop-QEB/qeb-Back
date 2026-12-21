@@ -124,7 +124,10 @@ const createPrismaClient = () => {
         }
         // Si algún destinatario es Diseñador, sumar a los Coordinadores de Diseño.
         let extra: number[] | undefined;
-        if (targetIds.length > 0) {
+        // Jos 2026-12-17 (Asana 1221633948953921): las Correcciones no van a
+        // Diseño, así que tampoco se avisa a los Coordinadores de Diseño.
+        const esCorreccionTarea = /^correcci[oó]n$/i.test(String(t.tipo || ''));
+        if (targetIds.length > 0 && !esCorreccionTarea) {
           const sup = await getSupervisionDiseno();
           if (targetIds.some((id) => sup.disenadores.has(id))) extra = sup.coordinadores;
         }

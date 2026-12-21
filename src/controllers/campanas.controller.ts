@@ -7283,6 +7283,58 @@ export class CampanasController {
         }
       }
 
+      // Jos 2026-12-17 (Asana 1221633948953921): la Corrección la crea Diseño al
+      // rechazar, pero debe llegar SOLO a los analistas que crearon la Revisión,
+      // nunca a Diseño (Diseño solo ve y resuelve Revisión de artes). Antes
+      // quedaba con id_responsable = diseñador que rechazó y, en el segundo
+      // ciclo, también con id_asignado = diseñador porque la Revisión ya traía
+      // los roles rotados.
+      const esCorreccion = tipo === 'Correccion' || tipo === 'Corrección';
+      let corrResponsableId = responsableId;
+      let corrResponsableNombre: string | null = responsableNombre || null;
+      let corrAsignadoIds: string | null = null;
+      let corrAsignadoNombres: string | null = null;
+      if (esCorreccion) {
+        const usuariosDiseno = await prisma.usuario.findMany({
+          where: { user_role: { in: ['Diseñadores', 'Diseñador', 'Coordinador de Diseño', 'Coordinador de Diseno'] }, deleted_at: null },
+          select: { id: true },
+        });
+        const idsDiseno = new Set(usuariosDiseno.map(u => u.id));
+        const parseIds = (raw: unknown): number[] => String(raw ?? '')
+          .split(',')
+          .map(x => parseInt(x.trim(), 10))
+          .filter(n => !isNaN(n) && n > 0);
+        let candidatos = parseIds(id_asignado).filter(n => !idsDiseno.has(n));
+        if (candidatos.length === 0) {
+          // Fallback: el lado que NO es Diseño de la Revisión original.
+          let revisionId: number | null = null;
+          try {
+            const c = contenido ? JSON.parse(contenido) : null;
+            revisionId = c?.original_revision_id ? Number(c.original_revision_id) : null;
+          } catch { revisionId = null; }
+          const revision = revisionId
+            ? await prisma.tareas.findUnique({ where: { id: revisionId }, select: { id_responsable: true, id_asignado: true } })
+            : null;
+          candidatos = [revision?.id_responsable ?? 0, ...parseIds(revision?.id_asignado)]
+            .filter(n => n > 0 && !idsDiseno.has(n));
+        }
+        candidatos = [...new Set(candidatos)];
+        const analistas = candidatos.length > 0
+          ? await prisma.usuario.findMany({ where: { id: { in: candidatos }, deleted_at: null }, select: { id: true, nombre: true } })
+          : [];
+        const ordenados = candidatos
+          .map(id => analistas.find(a => a.id === id))
+          .filter((a): a is { id: number; nombre: string } => !!a);
+        if (ordenados.length === 0) {
+          res.status(400).json({ success: false, error: 'No se encontró al analista que creó la revisión para asignarle la Corrección' });
+          return;
+        }
+        corrResponsableId = ordenados[0].id;
+        corrResponsableNombre = ordenados[0].nombre;
+        corrAsignadoIds = ordenados.map(a => a.id).join(',');
+        corrAsignadoNombres = ordenados.map(a => a.nombre).join(', ');
+      }
+
       const tarea = await prisma.tareas.create({
         data: {
           titulo: titulo || 'Nueva tarea',
@@ -7291,25 +7343,29 @@ export class CampanasController {
           estatus: estatusFinal,
           fecha_inicio: ahora,
           fecha_fin: fechaFinFinal,
-          id_responsable: responsableId,
-          responsable: responsableNombre || null,
+          id_responsable: esCorreccion ? corrResponsableId : responsableId,
+          responsable: esCorreccion ? corrResponsableNombre : (responsableNombre || null),
           // Para Revisión de artes nunca fallbackear al creador — debe venir
           // un diseñador del equipo. Si llega vacío es un error del front;
           // dejamos NULL para que sea visible y no se autoasigne en silencio.
-          asignado: (tipo === 'Impresión')
-            ? (responsableNombre || null)
-            : (tipo === 'Revision de artes')
-              ? (asignado || null)
-              : (asignado || responsableNombre || null),
+          asignado: esCorreccion
+            ? corrAsignadoNombres
+            : (tipo === 'Impresión')
+              ? (responsableNombre || null)
+              : (tipo === 'Revision de artes')
+                ? (asignado || null)
+                : (asignado || responsableNombre || null),
           // Normalizar id_asignado eliminando espacios para que el filtro
           // idAsignadoMatch del controlador de notificaciones sí matchee con
           // contains/startsWith/endsWith por coma sin espacio.
           id_asignado: ((): string | null => {
-            const raw = (tipo === 'Impresión')
-              ? String(responsableId)
-              : (tipo === 'Revision de artes')
-                ? (id_asignado || null)
-                : (id_asignado || String(responsableId));
+            const raw = esCorreccion
+              ? corrAsignadoIds
+              : (tipo === 'Impresión')
+                ? String(responsableId)
+                : (tipo === 'Revision de artes')
+                  ? (id_asignado || null)
+                  : (id_asignado || String(responsableId));
             return raw ? String(raw).replace(/\s+/g, '') : raw;
           })(),
           id_solicitud: solicitudId,
@@ -7731,9 +7787,12 @@ export class CampanasController {
       // Enviar correo al asignado de forma asíncrona (no bloquea la respuesta).
       // Para tareas de Diseño (Revisión/Corrección) tambien CC al Coordinador de Diseño.
       const EMAIL_TIPOS_ASIGNADO = ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección', 'Instalación', 'Impresión'];
-      const DISENO_TIPOS = ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección'];
-      if (EMAIL_TIPOS_ASIGNADO.includes(tipo || '') && id_asignado) {
-        const asignadoIdNum = parseInt(id_asignado);
+      // Jos 2026-12-17 (Asana 1221633948953921): la Corrección ya no es tarea de
+      // Diseño; el correo va al analista y sin copia al Coordinador de Diseño.
+      const DISENO_TIPOS = ['Revision de artes', 'Revisión de artes'];
+      const idAsignadoCorreo = esCorreccion ? String(corrResponsableId) : id_asignado;
+      if (EMAIL_TIPOS_ASIGNADO.includes(tipo || '') && idAsignadoCorreo) {
+        const asignadoIdNum = parseInt(idAsignadoCorreo);
         if (!isNaN(asignadoIdNum)) {
           prisma.usuario.findUnique({
             where: { id: asignadoIdNum },
@@ -8243,7 +8302,8 @@ export class CampanasController {
       // al nuevo asignado le llega una notificación de "te asignaron", al anterior
       // le llega "tu tarea fue reasignada" y la tarea desaparece de su bandeja porque
       // el filtro de notificaciones empareja id_asignado.
-      const TIPOS_DISENO = ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección'];
+      // Jos 2026-12-17 (Asana 1221633948953921): la Corrección no es tarea de Diseño.
+      const TIPOS_DISENO = ['Revision de artes', 'Revisión de artes'];
       const tareaEsDiseno = tareaPrevia && TIPOS_DISENO.includes(tareaPrevia.tipo || '');
       if (id_asignado !== undefined && tareaEsDiseno) {
         const parseIds = (raw: string | null | undefined) => new Set(
