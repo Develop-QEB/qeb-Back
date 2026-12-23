@@ -2699,6 +2699,10 @@ export class SolicitudesController {
       // parpadeaba justo después de responder → tareas huérfanas para DG/DCM
       // (caso 80875 Aldonza / 80876 Leonor). Si aun con reintentos falla, el
       // cron de madrugada (depurarTareasAutorizacionResueltas) lo repara.
+      // Director elegido a mano en el select de Nueva Solicitud (Opción 1,
+      // reestructura 2027): solo se aplica como fallback si el asesor no tiene
+      // red con director.
+      const directorDcmFallbackId = req.body?.director_dcm_id ? Number(req.body.director_dcm_id) : null;
       if (autorizacionInfo.tienePendientes && userId) {
         const MAX_INTENTOS = 3;
         for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
@@ -2709,7 +2713,10 @@ export class SolicitudesController {
               userId,
               userName,
               autorizacionInfo.pendientesDg,
-              autorizacionInfo.pendientesDcm
+              autorizacionInfo.pendientesDcm,
+              'solicitud',
+              undefined,
+              directorDcmFallbackId
             );
             break;
           } catch (err) {

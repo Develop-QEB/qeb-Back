@@ -940,7 +940,10 @@ export async function crearTareasAutorizacion(
   pendientesDg: number[],
   pendientesDcm: number[],
   origen: 'solicitud' | 'propuesta' | 'campana' = 'solicitud',
-  campaniaId?: number
+  campaniaId?: number,
+  // Fallback manual (Opción 1, reestructura 2027): Director Comercial elegido en
+  // el select de Nueva Solicitud. SOLO se usa si el asesor NO tiene red con director.
+  directorDcmFallbackId?: number | null
 ): Promise<void> {
   // UDC: desde oct-2026 Dirección UDC SÍ tiene tabulador (filas sap_database='UDC'
   // en criterios_autorizacion). Las caras pendientes cuyo formato está en ese
@@ -1066,10 +1069,18 @@ export async function crearTareasAutorizacion(
   // directores a la vez. Así cada Director aprueba SOLO las solicitudes de su
   // red. Marcos Barba pasó a Director Comercial normal con su propia red, por
   // eso YA NO hay un slot DCM especial por base UDC: UDC se autoriza por red
-  // igual que CIMU/TRADE. Si el asesor no tiene red con director (caso raro),
-  // el fallback usa `usuariosDcm` (todos) para no perder la autorización; el
-  // "select manual" para elegir director se resuelve en la UI de autorizaciones.
+  // igual que CIMU/TRADE.
   const directorComercial = await getDirectorComercialParaSolicitud(solicitudId);
+
+  // Fallback manual del "select" (Opción 1, Jos 2026-12-23): si el asesor NO tiene
+  // red con director, se usa el Director Comercial elegido a mano en Nueva
+  // Solicitud. Si tampoco hay, cae a `usuariosDcm` (todos) para no perder la tarea.
+  const directorDcmManual = (!directorComercial && directorDcmFallbackId)
+    ? await prisma.usuario.findFirst({
+        where: { id: Number(directorDcmFallbackId), deleted_at: null },
+        select: { id: true, nombre: true },
+      })
+    : null;
 
   // Gerente Comercial del asesor de la solicitud — filtro previo a DG.
   // Feedback 2026-07-17: cada asesor está en un equipo cuyo líder es su
@@ -1249,12 +1260,13 @@ export async function crearTareasAutorizacion(
     let tareaDcmId: number | null = null;
     const tareaDcmTipo: 'Autorización DCM' = 'Autorización DCM';
     if (pendientesDcm.length > 0 && !existeTareaDcm) {
-      // Ruteo por red: el Director Comercial del equipo del asesor. Fallback
-      // (asesor sin red con director) → todos los 'Director Comercial', para no
-      // perder la autorización (el select manual vive en la UI de autorizaciones).
+      // Ruteo por red: el Director Comercial del equipo del asesor. Si no tiene
+      // red con director, se usa el director elegido a mano en el select de Nueva
+      // Solicitud (directorDcmManual); y si tampoco, cae a todos los 'Director
+      // Comercial' para no perder la autorización.
       const asignadosDcm: { id: number; nombre: string }[] = directorComercial
         ? [directorComercial]
-        : usuariosDcm;
+        : (directorDcmManual ? [directorDcmManual] : usuariosDcm);
       if (asignadosDcm.length > 0) {
         const descDcm = `Se requiere autorización de Dirección Comercial para ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen}`;
         const tituloDcm = `Autorización requerida - ${etiquetaOrigen} #${idOrigen}`;
