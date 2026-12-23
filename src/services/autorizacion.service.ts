@@ -973,7 +973,10 @@ export async function crearTareasAutorizacion(
   pendientesDg: number[],
   pendientesDcm: number[],
   origen: 'solicitud' | 'propuesta' | 'campana' = 'solicitud',
-  campaniaId?: number
+  campaniaId?: number,
+  // Fallback manual (Opción 1, reestructura 2027): Director Comercial elegido en
+  // el select de Nueva Solicitud. SOLO se usa si el asesor NO tiene red con director.
+  directorDcmFallbackId?: number | null
 ): Promise<void> {
   // UDC: desde oct-2026 Dirección UDC SÍ tiene tabulador (filas sap_database='UDC'
   // en criterios_autorizacion). Las caras pendientes cuyo formato está en ese
@@ -1093,22 +1096,24 @@ export async function crearTareasAutorizacion(
     select: { id: true, nombre: true, correo_electronico: true }
   });
 
-  // DCM de UDC (aeropuerto): la "Dirección Comercial de Aeropuerto" (Marcos
-  // Barba, puesto/user_role 'Director Comercial Aeropuerto') ocupa el slot DCM
-  // SOLO para ventas UDC. El 'Director Comercial' normal (Rodrigo Margain) NO
-  // matchea ese puesto, así que se busca aparte y se usa solo si esVentaUDC.
-  const usuariosDcmUDC = esVentaUDC
-    ? await prisma.usuario.findMany({
-        where: {
-          deleted_at: null,
-          OR: [
-            { puesto: 'Director Comercial Aeropuerto' },
-            { user_role: 'Director Comercial Aeropuerto' },
-          ],
-        },
-        select: { id: true, nombre: true, correo_electronico: true },
+  // Ruteo DCM por red (reestructura Comercial 2027, Jos 2026-12-23): la
+  // autorización DCM se enruta al Director Comercial de la RED del asesor
+  // (miembro del equipo proposito 'filtro_autorizacion'), no a todos los
+  // directores a la vez. Así cada Director aprueba SOLO las solicitudes de su
+  // red. Marcos Barba pasó a Director Comercial normal con su propia red, por
+  // eso YA NO hay un slot DCM especial por base UDC: UDC se autoriza por red
+  // igual que CIMU/TRADE.
+  const directorComercial = await getDirectorComercialParaSolicitud(solicitudId);
+
+  // Fallback manual del "select" (Opción 1, Jos 2026-12-23): si el asesor NO tiene
+  // red con director, se usa el Director Comercial elegido a mano en Nueva
+  // Solicitud. Si tampoco hay, cae a `usuariosDcm` (todos) para no perder la tarea.
+  const directorDcmManual = (!directorComercial && directorDcmFallbackId)
+    ? await prisma.usuario.findFirst({
+        where: { id: Number(directorDcmFallbackId), deleted_at: null },
+        select: { id: true, nombre: true },
       })
-    : [];
+    : null;
 
   // Gerente Comercial del asesor de la solicitud — filtro previo a DG.
   // Feedback 2026-07-17: cada asesor está en un equipo cuyo líder es su
@@ -1289,30 +1294,21 @@ export async function crearTareasAutorizacion(
     // al GC (paso previo). Si no hay GC DCM, va directo a Autorización DCM
     // (fallback = comportamiento actual mientras la matriz se actualiza).
     //
-    // Feedback 2026-09-09 (Jos): el Filtro DCM aun no esta listo para prod
-    // (falta ajustar equipos + probar); temporalmente lo desactivamos con
-    // este flag para que todas las caras dcm=pendiente vayan directo a
-    // Autorización DCM (Rodrigo Margain). El flag se pondra en true cuando
-    // el ajuste (aprobado en stage) se merge a main. Ver hotfix/desactivar-filtro-dcm.
-    const FILTRO_DCM_HABILITADO = false;
+    // Reestructura Comercial 2027: la tarea DCM va directo al Director de la red
+    // (ya no existe el paso de Filtro DCM por gerente).
     let tareaDcmId: number | null = null;
     let tareaDcmTipo: 'Filtro Autorización DCM' | 'Autorización DCM' = 'Autorización DCM';
     if (pendientesDcm.length > 0 && !existeTareaDcm) {
-      const usarFiltroDcm = FILTRO_DCM_HABILITADO && gerenteComercialDcm !== null;
-      // UDC: la autorización DCM va a la Dirección Comercial de Aeropuerto (Marcos).
-      // Si no hay ese usuario en el entorno, fallback al DCM normal (Rodrigo) para
-      // no perder la tarea.
-      const asignadosDcm = usarFiltroDcm
-        ? [gerenteComercialDcm!]
-        : (esVentaUDC && usuariosDcmUDC.length > 0 ? usuariosDcmUDC : usuariosDcm);
+      // Ruteo por red: el Director Comercial del equipo del asesor. Si no tiene
+      // red con director, se usa el director elegido a mano en el select de Nueva
+      // Solicitud (directorDcmManual); y si tampoco, cae a todos los 'Director
+      // Comercial' para no perder la autorización.
+      const asignadosDcm: { id: number; nombre: string }[] = directorComercial
+        ? [directorComercial]
+        : (directorDcmManual ? [directorDcmManual] : usuariosDcm);
       if (asignadosDcm.length > 0) {
-        tareaDcmTipo = usarFiltroDcm ? 'Filtro Autorización DCM' : 'Autorización DCM';
-        const descDcm = usarFiltroDcm
-          ? `Revisar ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen} antes de enviar a Dirección Comercial.`
-          : `Se requiere autorización de Dirección Comercial para ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen}`;
-        const tituloDcm = usarFiltroDcm
-          ? `Filtro autorización DCM - ${etiquetaOrigen} #${idOrigen}`
-          : `Autorización requerida - ${etiquetaOrigen} #${idOrigen}`;
+        const descDcm = `Se requiere autorización de Dirección Comercial para ${pendientesDcm.length} circuito(s) de la ${etiquetaOrigen} #${idOrigen}`;
+        const tituloDcm = `Autorización requerida - ${etiquetaOrigen} #${idOrigen}`;
         const tareaDcm = await tx.tareas.create({
           data: {
             tipo: tareaDcmTipo,
