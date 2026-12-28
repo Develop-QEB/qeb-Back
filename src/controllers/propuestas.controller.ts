@@ -5813,9 +5813,21 @@ export class PropuestasController {
       const userName = req.user?.nombre || 'Usuario';
       const userRol = req.user?.rol || '';
 
+      const { caras: carasToUpdate } = req.body;
+
+      // Jos 2026-12-28 (propuesta 82531): si en el modal solo se AGREGARON
+      // circuitos (createCara con deferAuth) y no se modificó ninguno existente,
+      // el front llega aquí con caras: []. Antes se respondía "No hay cambios" y
+      // las caras nuevas se quedaban en 'pendiente' SIN tarea de autorización,
+      // con el candado de edición puesto y sin forma de destrabarlas. Ahora ese
+      // caso evalúa los pendientes y crea la tarea. Como no edita nada, no
+      // aplica el candado de Ajuste Cto-Cliente: en ese estatus el asesor SÍ
+      // puede agregar circuitos y necesita que se dispare su autorización.
+      const soloEvaluarAutorizacion = !Array.isArray(carasToUpdate) || carasToUpdate.length === 0;
+
       // Bloqueo Edición Asesores — un asesor comercial no puede editar circuitos
       // existentes mientras la propuesta esté en "Ajuste Cto-Cliente" o "Ajuste Inventario".
-      if (esAsesorComercial(userRol)) {
+      if (!soloEvaluarAutorizacion && esAsesorComercial(userRol)) {
         const propAjuste = await prisma.propuesta.findUnique({ where: { id: parseInt(id) }, select: { status: true } });
         if (propAjuste?.status === 'Ajuste Cto-Cliente' || propAjuste?.status === 'Ajuste Inventario') {
           res.status(403).json({ success: false, error: `Los asesores comerciales no pueden editar circuitos mientras la propuesta está en ${propAjuste.status}.` });
@@ -5823,10 +5835,38 @@ export class PropuestasController {
         }
       }
 
-      const { caras: carasToUpdate } = req.body;
-
-      if (!Array.isArray(carasToUpdate) || carasToUpdate.length === 0) {
-        res.json({ success: true, data: [], message: 'No hay cambios que guardar' });
+      if (soloEvaluarAutorizacion) {
+        const autorizacionSolo = await verificarCarasPendientes(String(id));
+        if (autorizacionSolo.tienePendientes && userId) {
+          const propuestaSolo = await prisma.propuesta.findUnique({
+            where: { id: parseInt(id as string) },
+            select: { solicitud_id: true },
+          });
+          if (propuestaSolo?.solicitud_id) {
+            await crearTareasAutorizacion(
+              propuestaSolo.solicitud_id,
+              parseInt(id as string),
+              userId,
+              userName,
+              autorizacionSolo.pendientesDg,
+              autorizacionSolo.pendientesDcm,
+              'propuesta'
+            );
+          }
+        }
+        // Reconciliar: cerrar tareas de autorización huérfanas si ya no hay pendientes.
+        if (userId) {
+          await reconciliarCierreTareasAutorizacion(String(id), undefined, autorizacionSolo.pendientesDg, autorizacionSolo.pendientesDcm);
+        }
+        const totalPendSolo = autorizacionSolo.pendientesDg.length + autorizacionSolo.pendientesDcm.length;
+        console.log(`[bulkUpdateCaras] Solo evaluación de autorización para propuesta ${id}: ${totalPendSolo} pendiente(s)`);
+        res.json({
+          success: true,
+          data: [],
+          message: totalPendSolo > 0
+            ? `${totalPendSolo} circuito(s) requieren autorización.`
+            : 'No hay cambios que guardar',
+        });
         return;
       }
 

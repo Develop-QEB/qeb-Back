@@ -13675,9 +13675,18 @@ export class CampanasController {
       const userName = req.user?.nombre || 'Usuario';
       const userRol = req.user?.rol || '';
 
+      const { caras: carasToUpdate } = req.body;
+
+      // Jos 2026-12-28 (propuesta 82531): mismo caso que en propuestas. Si en el
+      // borrador solo se AGREGARON circuitos (createCara con deferAuth) y no se
+      // modificó ninguno, el front manda caras: [] y aquí se evalúan los
+      // pendientes para crear la tarea de autorización. No edita nada, así que
+      // no aplica el candado de Ajuste CTO Cliente.
+      const soloEvaluarAutorizacion = !Array.isArray(carasToUpdate) || carasToUpdate.length === 0;
+
       // Bloqueo Edición Asesores — Estatus Ajuste CTO: un asesor comercial no puede
       // editar circuitos existentes mientras la campaña esté en "Ajuste CTO Cliente".
-      if (esAsesorComercial(userRol)) {
+      if (!soloEvaluarAutorizacion && esAsesorComercial(userRol)) {
         const campAjuste = await prisma.campania.findUnique({ where: { id: campanaId }, select: { status: true } });
         if (campAjuste?.status === 'Ajuste CTO Cliente') {
           res.status(403).json({ success: false, error: 'Los asesores comerciales no pueden editar circuitos mientras la campaña está en Ajuste CTO Cliente.' });
@@ -13685,10 +13694,47 @@ export class CampanasController {
         }
       }
 
-      const { caras: carasToUpdate } = req.body;
-
-      if (!Array.isArray(carasToUpdate) || carasToUpdate.length === 0) {
-        res.json({ success: true, data: [], message: 'No hay cambios que guardar' });
+      if (soloEvaluarAutorizacion) {
+        const campSolo = await prisma.campania.findUnique({ where: { id: campanaId }, select: { cotizacion_id: true } });
+        const cotSolo = campSolo?.cotizacion_id
+          ? await prisma.cotizacion.findUnique({ where: { id: campSolo.cotizacion_id }, select: { id_propuesta: true } })
+          : null;
+        const idquoteSolo = cotSolo?.id_propuesta ? String(cotSolo.id_propuesta) : '';
+        if (!idquoteSolo) {
+          res.json({ success: true, data: [], message: 'No hay cambios que guardar' });
+          return;
+        }
+        const autorizacionSolo = await verificarCarasPendientes(idquoteSolo);
+        if (autorizacionSolo.tienePendientes && userId) {
+          const propuestaSolo = await prisma.propuesta.findUnique({
+            where: { id: parseInt(idquoteSolo) },
+            select: { solicitud_id: true },
+          });
+          if (propuestaSolo?.solicitud_id) {
+            await crearTareasAutorizacion(
+              propuestaSolo.solicitud_id,
+              parseInt(idquoteSolo),
+              userId,
+              userName,
+              autorizacionSolo.pendientesDg,
+              autorizacionSolo.pendientesDcm,
+              'campana',
+              campanaId
+            );
+          }
+        }
+        if (userId) {
+          await reconciliarCierreTareasAutorizacion(idquoteSolo, campanaId, autorizacionSolo.pendientesDg, autorizacionSolo.pendientesDcm);
+        }
+        const totalPendSolo = autorizacionSolo.pendientesDg.length + autorizacionSolo.pendientesDcm.length;
+        console.log(`[campanas.bulkUpdateCaras] Solo evaluación de autorización para campana ${id}: ${totalPendSolo} pendiente(s)`);
+        res.json({
+          success: true,
+          data: [],
+          message: totalPendSolo > 0
+            ? `${totalPendSolo} circuito(s) requieren autorización.`
+            : 'No hay cambios que guardar',
+        });
         return;
       }
 
