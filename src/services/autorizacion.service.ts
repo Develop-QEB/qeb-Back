@@ -158,6 +158,82 @@ async function getGerenteComercialDcmParaSolicitud(
   return getGerenteComercialParaSolicitud(solicitudId);
 }
 
+// Roles que pueden ser el Director Comercial líder de una red para la dimensión
+// DCM: reciben la tarea 'Autorización DCM' SOLO de los asesores de su equipo
+// (equipo proposito 'filtro_autorizacion'). El 'Director Comercial General'
+// (Ricardo Carvajal) NO aprueba autorizaciones (matriz Comercial 2027), por eso
+// NO está en esta lista. Reestructura 2027 / Jos 2026-12-23.
+const DIRECTOR_COMERCIAL_DCM_ROLES = [
+  'Director Comercial',
+  'Dirección Comercial',
+  'Direccion Comercial',
+  'DCM',
+];
+
+/**
+ * Encuentra el Director Comercial líder del equipo (proposito
+ * 'filtro_autorizacion') al que pertenece el asesor de una solicitud. Espejo de
+ * getGerenteComercialParaSolicitud pero para la dimensión DCM: así cada Director
+ * Comercial aprueba SOLO las solicitudes de su red (reestructura 2027).
+ *
+ * Devuelve null si no se resuelve (asesor sin equipo de filtro, o equipo sin
+ * Director) — crearTareasAutorizacion hace fallback a "todos los directores".
+ */
+async function getDirectorComercialParaSolicitud(
+  solicitudId: number
+): Promise<{ id: number; nombre: string } | null> {
+  const sol = await prisma.solicitud.findFirst({
+    where: { id: solicitudId, deleted_at: null },
+    select: { asesor: true, usuario_id: true },
+  });
+  if (!sol) return null;
+
+  // 1) Resolver asesorId: por nombre exacto (solicitud.asesor) y fallback al creador.
+  let asesorId: number | null = null;
+  const asesorNombre = (sol.asesor || '').trim();
+  if (asesorNombre) {
+    const u = await prisma.usuario.findFirst({
+      where: { deleted_at: null, nombre: { equals: asesorNombre } },
+      select: { id: true },
+    });
+    if (u) asesorId = u.id;
+  }
+  if (!asesorId && sol.usuario_id) asesorId = sol.usuario_id;
+  if (!asesorId) return null;
+
+  // 2) Equipos del asesor con proposito 'filtro_autorizacion' (los de ruteo).
+  const equiposDelAsesor = await prisma.usuario_equipo.findMany({
+    where: {
+      usuario_id: asesorId,
+      equipo: { deleted_at: null, proposito: 'filtro_autorizacion' },
+    },
+    select: { equipo_id: true },
+  });
+  if (equiposDelAsesor.length === 0) return null;
+
+  // 3) Dentro de esos equipos, el miembro con rol de Director Comercial.
+  for (const eq of equiposDelAsesor) {
+    const directorMembership = await prisma.usuario_equipo.findFirst({
+      where: {
+        equipo_id: eq.equipo_id,
+        usuario: {
+          deleted_at: null,
+          user_role: { not: 'Gerente Comercial' },
+          OR: [
+            { user_role: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+            { puesto: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+          ],
+        },
+      },
+      include: { usuario: { select: { id: true, nombre: true } } },
+    });
+    if (directorMembership?.usuario) {
+      return { id: directorMembership.usuario.id, nombre: directorMembership.usuario.nombre };
+    }
+  }
+  return null;
+}
+
 /**
  * Normaliza el nombre de la plaza para buscar en criterios
  * Para Ciudad de México usa el estado (porque las ciudades son alcaldías)
