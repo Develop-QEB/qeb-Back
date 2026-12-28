@@ -12994,6 +12994,7 @@ export class CampanasController {
         solicitudId,
         caraIds: idsToDelete,
         solicitanteNombre: req.user?.nombre || 'Usuario',
+        solicitanteId: req.user?.userId ?? null,
         resumen: resumen ? `Circuitos: ${resumen}` : undefined,
         motivo: motivoEliminacion,
       });
