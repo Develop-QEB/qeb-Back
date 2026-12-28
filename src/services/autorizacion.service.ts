@@ -2804,10 +2804,14 @@ export async function crearAutorizacionEliminacionCampana(params: {
   solicitudId: number;
   caraIds: number[];
   solicitanteNombre: string;
+  // Quien pidió la eliminación: va como responsable/"Creador" de la tarea. La
+  // bandeja de autorizaciones filtra por id_asignado (el aprobador), así que no
+  // le aparece al asesor como pendiente propia.
+  solicitanteId?: number | null;
   resumen?: string;
   motivo?: string; // Nota de ELIMINACIÓN (por qué se borra) — viaja en la tarea → la ve el gerente y DG.
 }): Promise<{ tareaId: number; tipo: string; conFiltro: boolean; caras: number }> {
-  const { campaniaId, propuestaId, solicitudId, caraIds, solicitanteNombre, resumen, motivo } = params;
+  const { campaniaId, propuestaId, solicitudId, caraIds, solicitanteNombre, solicitanteId, resumen, motivo } = params;
 
   // Dedup vs tareas de eliminación abiertas de esta campaña.
   const abiertas = await prisma.tareas.findMany({
@@ -2873,8 +2877,8 @@ export async function crearAutorizacionEliminacionCampana(params: {
       titulo: tituloBase, // el gerente DECIDE (ya no es "filtro"), sin prefijo confuso
       descripcion: desc,
       estatus: 'Pendiente',
-      id_responsable: responsables[0].id,
-      responsable: responsables[0].nombre,
+      id_responsable: solicitanteId || responsables[0].id,
+      responsable: solicitanteId ? solicitanteNombre : responsables[0].nombre,
       id_solicitud: String(solicitudId),
       id_propuesta: String(propuestaId),
       campania_id: campaniaId,
@@ -2917,8 +2921,8 @@ export async function crearAutorizacionEliminacionCampana(params: {
           descripcion: `ℹ️ Solo para tu conocimiento, no requiere tu autorización. La autoriza ${responsables.map((r) => r.nombre).join(', ')} (Dirección Comercial).\n\n`
             + desc,
           estatus: 'Pendiente',
-          id_responsable: u.id,
-          responsable: u.nombre,
+          id_responsable: solicitanteId || u.id,
+          responsable: solicitanteId ? solicitanteNombre : u.nombre,
           id_solicitud: String(solicitudId),
           id_propuesta: String(propuestaId),
           campania_id: campaniaId,
