@@ -139,6 +139,14 @@ async function getGerenteComercialParaSolicitud(
 // (equipo proposito 'filtro_autorizacion'). El 'Director Comercial General'
 // (Ricardo Carvajal) NO aprueba autorizaciones (matriz Comercial 2027), por eso
 // NO está en esta lista. Reestructura 2027 / Jos 2026-12-23.
+// Director Comercial General: NO autoriza; solo recibe avisos informativos
+// (p.ej. eliminación de circuitos, reestructura 2027).
+const DIRECTOR_COMERCIAL_GENERAL_ROLES = [
+  'Director Comercial General',
+  'Dirección Comercial General',
+  'Direccion Comercial General',
+];
+
 const DIRECTOR_COMERCIAL_DCM_ROLES = [
   'Director Comercial',
   'Dirección Comercial',
@@ -2605,8 +2613,8 @@ export async function ejecutarEliminacionCarasCampana(
   return { eliminadas: caraIds.length, reservas: reservasCount, circuitos: detalle.items, resumen: detalle.resumen };
 }
 
-/** Crea la tarea de autorización de eliminación (Filtro GC si el asesor tiene
- *  Gerente Comercial; si no, directo a DG). NO borra nada. Dedup: ignora caras
+/** Crea la tarea de autorización de eliminación para el Director Comercial de la
+ *  red del asesor (reestructura 2027) + aviso al Director Comercial General. NO borra nada. Dedup: ignora caras
  *  que ya tengan una tarea de eliminación abierta. */
 export async function crearAutorizacionEliminacionCampana(params: {
   campaniaId: number;
@@ -2637,7 +2645,6 @@ export async function crearAutorizacionEliminacionCampana(params: {
     return { tareaId: abiertas[0]?.id ?? 0, tipo: 'existente', conFiltro: false, caras: 0 };
   }
 
-  const gc = await getGerenteComercialParaSolicitud(solicitudId);
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now.getTime());
   fechaFin.setDate(fechaFin.getDate() + 7);
@@ -2650,14 +2657,33 @@ export async function crearAutorizacionEliminacionCampana(params: {
     + (motivoTxt ? `\n\nMotivo de eliminación: ${motivoTxt}` : '')
     + (detalleCircuitos ? `\n\nCircuitos a eliminar:\n${detalleCircuitos}` : (resumen ? `\n${resumen}` : ''));
 
-  // [Solo Gerencia] La eliminación NUNCA va a DG: debe llegar al GERENTE de
-  // autorización del asesor (miembro del equipo con proposito 'filtro_autorizacion').
-  // Si el asesor no tiene gerente configurado, se BLOQUEA (no se escala a Dirección).
-  if (!gc) {
-    throw new Error('No se encontró Gerente de autorización para el asesor de esta campaña. Revisa su equipo de filtro de autorización.');
+  // Reestructura Comercial 2027 (IMU, dic-2026): la eliminación de circuitos
+  // (catorcenas pasadas y futuras) la autoriza el DIRECTOR COMERCIAL de la red
+  // del asesor (equipo proposito 'filtro_autorizacion'), ya NO el Gerente
+  // Comercial. UDC igual, por red (Akary quitó el caso especial de aeropuerto).
+  // Sin director en su red → a TODOS los Directores Comerciales para no perder
+  // la autorización. El Director Comercial General solo recibe un aviso.
+  const director = await getDirectorComercialParaSolicitud(solicitudId);
+  let responsables: { id: number; nombre: string }[];
+  if (director) {
+    responsables = [director];
+  } else {
+    responsables = await prisma.usuario.findMany({
+      where: {
+        deleted_at: null,
+        NOT: { user_role: 'Gerente Comercial' },
+        OR: [
+          { user_role: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+          { puesto: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+        ],
+      },
+      select: { id: true, nombre: true },
+    });
   }
-  const responsables: { id: number; nombre: string }[] = [{ id: gc.id, nombre: gc.nombre }];
-  const tipoTarea: string = TIPO_FILTRO_ELIMINACION;
+  if (responsables.length === 0) {
+    throw new Error('No se encontró Director Comercial para autorizar la eliminación. Revisa la red (equipo de autorización) del asesor.');
+  }
+  const tipoTarea = TIPO_FILTRO_ELIMINACION;
 
   const tarea = await prisma.tareas.create({
     data: {
@@ -2683,14 +2709,53 @@ export async function crearAutorizacionEliminacionCampana(params: {
       tipo: 'autorizacion_solicitud_campana',
       ref_id: campaniaId,
       accion: `${solicitanteNombre} solicitó autorización para eliminar ${caraIdsNuevas.length} circuito(s)`,
-      detalles: JSON.stringify({ tareaId: tarea.id, solicitanteNombre, caraIds: caraIdsNuevas, conFiltro: !!gc }),
+      detalles: JSON.stringify({ tareaId: tarea.id, solicitanteNombre, caraIds: caraIdsNuevas, conFiltro: !!director }),
     },
   });
+
+  // Aviso SOLO informativo al Director Comercial General (no autoriza).
+  // Best-effort: si falla no tumba la solicitud de eliminación.
+  try {
+    const dcg = await prisma.usuario.findMany({
+      where: {
+        deleted_at: null,
+        OR: [
+          { user_role: { in: DIRECTOR_COMERCIAL_GENERAL_ROLES } },
+          { puesto: { in: DIRECTOR_COMERCIAL_GENERAL_ROLES } },
+        ],
+      },
+      select: { id: true, nombre: true },
+    });
+    for (const u of dcg) {
+      if (responsables.some((r) => r.id === u.id)) continue;
+      await prisma.tareas.create({
+        data: {
+          tipo: 'Notificación',
+          titulo: `Solicitud de eliminación (informativo) — Campaña #${campaniaId}`,
+          descripcion: `ℹ️ Solo para tu conocimiento, no requiere tu autorización. La autoriza ${responsables.map((r) => r.nombre).join(', ')} (Dirección Comercial).\n\n`
+            + desc,
+          estatus: 'Pendiente',
+          id_responsable: u.id,
+          responsable: u.nombre,
+          id_solicitud: String(solicitudId),
+          id_propuesta: String(propuestaId),
+          campania_id: campaniaId,
+          contenido: 'campana',
+          id_asignado: String(u.id),
+          asignado: u.nombre,
+          fecha_inicio: now,
+          fecha_fin: now,
+        },
+      });
+    }
+  } catch (e) {
+    console.error('[crearAutorizacionEliminacionCampana] aviso a Director Comercial General falló:', e);
+  }
 
   emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId: tarea.id, tipo: tipoTarea });
   emitToAll(SOCKET_EVENTS.TAREA_CREADA, { tareaId: tarea.id, tipo: tipoTarea });
 
-  return { tareaId: tarea.id, tipo: tipoTarea, conFiltro: !!gc, caras: caraIdsNuevas.length };
+  return { tareaId: tarea.id, tipo: tipoTarea, conFiltro: !!director, caras: caraIdsNuevas.length };
 }
 
 /** Aprueba una tarea de eliminación → EJECUTA el borrado directo. El GERENTE decide
@@ -2737,7 +2802,7 @@ export async function aprobarEliminacionCampana(
     data: {
       tipo: 'autorizacion_solicitud_campana',
       ref_id: tarea.campania_id || 0,
-      accion: `${aprobadorNombre} (Gerencia) aprobó la eliminación de ${res.eliminadas} circuito(s)`,
+      accion: `${aprobadorNombre} (Dirección Comercial) aprobó la eliminación de ${res.eliminadas} circuito(s)`,
       detalles: JSON.stringify({
         tareaId,
         eliminadas: res.eliminadas,
@@ -2767,7 +2832,7 @@ export async function aprobarEliminacionCampana(
           titulo: `Circuito(s) eliminado(s) — Campaña #${tarea.campania_id}`,
           descripcion:
             `✅ Se autorizó y eliminó ${res.eliminadas} circuito(s) que solicitaste de la Campaña #${tarea.campania_id}`
-            + ` (autorizó ${aprobadorNombre}, Gerencia).`
+            + ` (autorizó ${aprobadorNombre}, Dirección Comercial).`
             + (res.resumen ? `\n\nCircuitos eliminados:\n${res.resumen}` : '')
             + ((comentario || '').trim() ? `\n\nComentario: ${(comentario || '').trim()}` : ''),
           estatus: 'Pendiente',
@@ -2827,7 +2892,7 @@ export async function rechazarEliminacionCampana(
         data: {
           tipo: 'Rechazo Eliminación',
           titulo: `Eliminación rechazada — Campaña #${tarea.campania_id}`,
-          descripcion: `Tu solicitud para eliminar ${nCircuitos} circuito(s) de la Campaña #${tarea.campania_id} fue RECHAZADA por ${rechazadorNombre} (Gerencia). Motivo: ${motivoLimpio}.`,
+          descripcion: `Tu solicitud para eliminar ${nCircuitos} circuito(s) de la Campaña #${tarea.campania_id} fue RECHAZADA por ${rechazadorNombre} (Dirección Comercial). Motivo: ${motivoLimpio}.`,
           estatus: 'Pendiente',
           id_responsable: destinatarioId,
           responsable: destinatarioNombre,
