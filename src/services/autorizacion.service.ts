@@ -2372,6 +2372,10 @@ export const TIPO_FILTRO_ELIMINACION = 'Filtro Autorización Eliminación';
 export const TIPO_AUTORIZACION_ELIMINACION = 'Autorización Eliminación';
 // Tarea de aviso al asesor de que su circuito YA fue eliminado (tras aprobar).
 export const TIPO_AVISO_ELIMINACION = 'Aviso Eliminación';
+// Copia de SOLO LECTURA para el Director Comercial General (reestructura 2027):
+// ve la autorización completa pero no aprueba ni rechaza. Se cierra sola cuando
+// el Director Comercial de la red resuelve la tarea principal.
+export const TIPO_LECTURA_ELIMINACION = 'Autorización Eliminación (Solo lectura)';
 
 // Arma el detalle de los circuitos (catorcena, artículo, formato, caras, tarifa,
 // inversión) para tareas e historial. Debe llamarse ANTES de borrar las caras.
@@ -2606,7 +2610,7 @@ export async function crearAutorizacionEliminacionCampana(params: {
     },
   });
 
-  // Aviso SOLO informativo al Director Comercial General (no autoriza).
+  // Tarea de autorización de SOLO LECTURA al Director Comercial General (no autoriza).
   // Best-effort: si falla no tumba la solicitud de eliminación.
   try {
     const dcg = await prisma.usuario.findMany({
@@ -2623,8 +2627,8 @@ export async function crearAutorizacionEliminacionCampana(params: {
       if (responsables.some((r) => r.id === u.id)) continue;
       await prisma.tareas.create({
         data: {
-          tipo: 'Notificación',
-          titulo: `Solicitud de eliminación (informativo) — Campaña #${campaniaId}`,
+          tipo: TIPO_LECTURA_ELIMINACION,
+          titulo: `${tituloBase} (solo lectura)`,
           descripcion: `ℹ️ Solo para tu conocimiento, no requiere tu autorización. La autoriza ${responsables.map((r) => r.nombre).join(', ')} (Dirección Comercial).\n\n`
             + desc,
           estatus: 'Pendiente',
@@ -2634,12 +2638,13 @@ export async function crearAutorizacionEliminacionCampana(params: {
           id_propuesta: String(propuestaId),
           campania_id: campaniaId,
           contenido: 'campana',
+          ids_reservas: caraIdsNuevas.join(','),
           id_asignado: String(u.id),
           asignado: u.nombre,
-          fecha_inicio: now,
-          fecha_fin: now,
+          fecha_fin: fechaFin,
         },
       });
+      emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tipo: TIPO_LECTURA_ELIMINACION });
     }
   } catch (e) {
     console.error('[crearAutorizacionEliminacionCampana] aviso a Director Comercial General falló:', e);
@@ -2691,6 +2696,7 @@ export async function aprobarEliminacionCampana(
 
   const res = await ejecutarEliminacionCarasCampana(caraIds, solicitanteNombre, aprobadorNombre);
   await prisma.tareas.update({ where: { id: tareaId }, data: { estatus: 'Atendido' } });
+  await cerrarCopiasLecturaEliminacion(tarea, 'Atendido');
   await prisma.historial.create({
     data: {
       tipo: 'autorizacion_solicitud_campana',
@@ -2778,6 +2784,7 @@ export async function rechazarEliminacionCampana(
   const destinatarioNombre = solicitud?.nombre_usuario || '';
   const nCircuitos = (tarea.ids_reservas || '').split(',').map(s => s.trim()).filter(Boolean).length;
 
+  await cerrarCopiasLecturaEliminacion(tarea, 'Rechazado');
   await prisma.$transaction(async (tx) => {
     await tx.tareas.update({ where: { id: tareaId }, data: { estatus: 'Rechazado' } });
     if (destinatarioId) {
@@ -2810,6 +2817,28 @@ export async function rechazarEliminacionCampana(
   });
   emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId, tipo: 'Rechazo Eliminación' });
   emitToAll(SOCKET_EVENTS.TAREA_CREADA, { tareaId, tipo: 'Rechazo Eliminación' });
+}
+
+/** Cierra la(s) copia(s) de solo lectura del Director Comercial General ligadas
+ *  a la tarea principal (misma campaña + mismos circuitos). Best-effort. */
+async function cerrarCopiasLecturaEliminacion(
+  tarea: { campania_id: number | null; ids_reservas: string | null },
+  estatus: 'Atendido' | 'Rechazado'
+): Promise<void> {
+  if (!tarea.campania_id || !tarea.ids_reservas) return;
+  try {
+    await prisma.tareas.updateMany({
+      where: {
+        tipo: TIPO_LECTURA_ELIMINACION,
+        campania_id: tarea.campania_id,
+        ids_reservas: tarea.ids_reservas,
+        estatus: { notIn: ['Atendido', 'Cancelado', 'Rechazado'] },
+      },
+      data: { estatus },
+    });
+  } catch (e) {
+    console.error('[eliminación] no se pudieron cerrar las copias de solo lectura:', e);
+  }
 }
 
 /** ¿La tarea es de autorización de eliminación (filtro o DG)? Para ramificar
