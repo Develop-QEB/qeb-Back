@@ -13443,7 +13443,7 @@ export class CampanasController {
         requiereAutorizacion: true,
         message: solicitud.tipo === 'existente'
           ? 'Ya existe una solicitud de eliminación pendiente para este circuito.'
-          : 'Solicitud de eliminación enviada a autorización de Gerencia.',
+          : 'Solicitud de eliminación enviada a autorización de Dirección Comercial.',
         tareaId: solicitud.tareaId,
         caras: solicitud.caras,
       });
