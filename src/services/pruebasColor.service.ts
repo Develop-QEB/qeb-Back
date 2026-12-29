@@ -1751,6 +1751,19 @@ export async function listarTareasAsociadas(pruebaId: number) {
  *   - 'finalizar' sobre Seguimiento Prueba de color → marca tarea
  *     Finalizada + llama al hook que pone prueba en 'aprobada'.
  */
+// Jos 2026-12-29 (tickets Diseño 671/673): al resolver/cerrar una tarea de
+// Revisión desde el modal, los listados de Tareas de los demás clientes no se
+// enteraban (no se emitía socket) y la tarea seguía viéndose Pendiente hasta
+// recargar. Se avisa igual que lo hace el resto del módulo de tareas.
+function emitirTareaRevisionActualizada(tareaId: number, estatus: string): void {
+  try {
+    emitToAll(SOCKET_EVENTS.TAREA_ACTUALIZADA, { tareaId, estatus, origen: 'pruebas_color' });
+    emitToAll(SOCKET_EVENTS.NOTIFICACION_LEIDA, { ids: [tareaId], estatus });
+  } catch (e) {
+    console.error('[pruebasColor] emitirTareaRevisionActualizada falló:', e);
+  }
+}
+
 export async function resolverTareaAsociada(input: {
   pruebaId: number;
   tareaId: number;
@@ -1888,6 +1901,7 @@ export async function resolverTareaAsociada(input: {
         where: { id: tareaId },
         data: { evidencia: JSON.stringify(evidenciaActual) },
       });
+      emitirTareaRevisionActualizada(tareaId, 'Pendiente');
       return { tareaId, nuevoEstatus: `Pendiente (${pendientes.length} por resolver)` };
     }
 
@@ -1952,6 +1966,7 @@ export async function resolverTareaAsociada(input: {
         evidencia: JSON.stringify(evidenciaActual),
       },
     });
+    emitirTareaRevisionActualizada(tareaId, estatusFinal);
     return { tareaId, nuevoEstatus: estatusFinal };
   };
 
@@ -1997,6 +2012,7 @@ export async function resolverTareaAsociada(input: {
       archivo_adjunto,
       enlace_adjunto,
     });
+    emitirTareaRevisionActualizada(tareaId, 'Atendido');
     return { tareaId, nuevoEstatus: 'Atendido' };
   }
 
@@ -2021,6 +2037,7 @@ export async function resolverTareaAsociada(input: {
       archivo_adjunto,
       enlace_adjunto,
     });
+    emitirTareaRevisionActualizada(tareaId, 'Rechazado');
     return { tareaId, nuevoEstatus: 'Rechazado' };
   }
 
@@ -2036,6 +2053,7 @@ export async function resolverTareaAsociada(input: {
       userId,
       userNombre,
     );
+    emitirTareaRevisionActualizada(tareaId, 'Atendido');
     return { tareaId, nuevoEstatus: 'Atendido' };
   }
 
