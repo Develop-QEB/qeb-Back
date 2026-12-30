@@ -1,5 +1,6 @@
 import { Response } from 'express';
 import prisma from '../utils/prisma';
+import { fueraDelFlujoDeArtes } from '../constants/tareasArtes';
 import { AuthRequest } from '../types';
 import { getMexicoDate, normalizaHoraHHMM } from '../utils/dateHelper';
 import {
@@ -3201,8 +3202,11 @@ export class SolicitudesController {
         }
 
         // Update existing tareas to "Atendido"
+        // Jos 2026-12-30: sin las tareas del flujo de artes (las Revisiones
+        // Anticipadas / Pruebas de Color pedidas desde Solicitudes siguen
+        // abiertas hasta que Diseño resuelva sus artes).
         await tx.tareas.updateMany({
-          where: { id_solicitud: solicitud.id.toString() },
+          where: { id_solicitud: solicitud.id.toString(), ...fueraDelFlujoDeArtes },
           data: { estatus: 'Atendido' },
         });
 

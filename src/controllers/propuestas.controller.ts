@@ -1,5 +1,6 @@
 import { Response } from 'express';
 import prisma from '../utils/prisma';
+import { fueraDelFlujoDeArtes } from '../constants/tareasArtes';
 import { AuthRequest } from '../types';
 import { serializeBigInt } from '../utils/serialization';
 import {
@@ -2326,8 +2327,11 @@ export class PropuestasController {
         }
 
         // 2. Update tareas status
+        // Jos 2026-12-30 (tickets Diseño 674/675): sin las tareas del flujo de
+        // artes; una Revisión con artes pendientes quedaba 'Aprobada' al aprobar
+        // la propuesta y Diseño ya no la veía como pendiente.
         await tx.tareas.updateMany({
-          where: { id_propuesta: String(propuestaId) },
+          where: { id_propuesta: String(propuestaId), ...fueraDelFlujoDeArtes },
           data: { estatus: 'Aprobada' },
         });
 
