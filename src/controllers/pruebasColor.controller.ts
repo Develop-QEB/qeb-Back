@@ -280,11 +280,13 @@ export async function resolverTarea(req: AuthRequest, res: Response): Promise<vo
     if (!Number.isFinite(pruebaId) || pruebaId <= 0) { res.status(400).json({ success: false, error: 'id invalido' }); return; }
     if (!Number.isFinite(tareaId) || tareaId <= 0) { res.status(400).json({ success: false, error: 'tareaId invalido' }); return; }
 
-    const { accion, comentario, archivo_adjunto, enlace_adjunto, prueba_id_objetivo } = req.body as {
+    const { accion, comentario, archivo_adjunto, enlace_adjunto, referencia_adjunto, prueba_id_objetivo } = req.body as {
       accion?: string;
       comentario?: string;
       archivo_adjunto?: string | null;
       enlace_adjunto?: string | null;
+      // Jos 2026-12-30 (Asana 1216760439486661): referencia al aprobar/rechazar.
+      referencia_adjunto?: string | null;
       // Jos 2026-11-24: cuando la tarea agrupa N pruebas (batch), el revisor
       // resuelve una a la vez. Este campo indica cuál del array se está
       // resolviendo. Si la tarea es individual (contenido.pruebaColorId), se
@@ -322,6 +324,7 @@ export async function resolverTarea(req: AuthRequest, res: Response): Promise<vo
       comentario: comentario || undefined,
       archivo_adjunto: archivo_adjunto || null,
       enlace_adjunto: enlace_adjunto || null,
+      referencia_adjunto: typeof referencia_adjunto === 'string' && referencia_adjunto.trim() ? referencia_adjunto.trim().slice(0, 1000) : null,
       userId,
       userNombre,
       pruebaIdObjetivo,
