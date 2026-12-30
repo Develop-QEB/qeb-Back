@@ -73,6 +73,9 @@ export const TIPOS_TAREA: CatalogoItem[] = [
 export function canonicalizarTipoTarea(tipo: string | null | undefined): string {
   const t = normalizarClave(tipo);
   if (!t) return '';
+  // Debe ir ANTES de la regla genérica de 'seguimiento': si no, nunca se alcanza
+  // y el toggle propio de Prueba de color queda sin efecto.
+  if (t.startsWith('seguimiento prueba de color')) return 'Seguimiento Prueba de color';
   if (t.startsWith('seguimiento')) return 'Seguimiento';
   if (t.startsWith('aprobacion') || t.startsWith('rechazo')) return 'Resultado de autorización';
   if (t.startsWith('autorizacion dg')) return 'Autorización DG';
@@ -85,7 +88,6 @@ export function canonicalizarTipoTarea(tipo: string | null | undefined): string 
   if (t.startsWith('revision de artes')) return 'Revisión de artes';
   if (t.startsWith('correccion')) return 'Corrección';
   if (t.startsWith('actividad comercial')) return 'Actividad Comercial';
-  if (t.startsWith('seguimiento prueba de color')) return 'Seguimiento Prueba de color';
   // Coincidencia exacta contra el catálogo (normalizada); si no, deja el tipo tal cual.
   const match = TIPOS_TAREA.find((x) => normalizarClave(x.clave) === t);
   return match ? match.clave : (tipo || '');
