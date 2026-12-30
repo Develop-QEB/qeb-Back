@@ -1654,33 +1654,63 @@ async function crearTareaRechazoAgrupada(
 // revisión de artes. El filtro de "abiertas" NO incluye 'Atendido' (si ya
 // está cerrada, nada que hacer).
 async function cerrarTareaAsociada(pruebaId: number, tipo: string, actorNombre: string) {
+  const ESTATUS_ABIERTAS = ['Pendiente', 'En proceso', 'En Proceso', 'Activo'];
   const tareas = await prisma.tareas.findMany({
     where: {
       tipo,
-      estatus: { in: ['Pendiente', 'En proceso', 'En Proceso', 'Activo'] },
+      estatus: { in: ESTATUS_ABIERTAS },
     },
     select: { id: true, contenido: true },
   });
-  const objetivo = tareas.filter(t => {
-    if (!t.contenido) return false;
+  const esRevision = tipo === 'Revisión de artes' || tipo === 'Revision de artes';
+  const objetivo: number[] = [];
+  const batchConPrueba: { id: number; ids: number[] }[] = [];
+  for (const t of tareas) {
+    if (!t.contenido) continue;
     try {
       const c = JSON.parse(t.contenido);
       // Jos 2026-11-24: tareas batch de Revisión (N pruebas en pruebaColorIds)
       // se cierran por resolverEnBatch cuando TODAS están resueltas. Evitamos
       // cerrarlas prematuramente desde el hook por cada prueba individual.
-      if (Array.isArray(c.pruebaColorIds) && c.pruebaColorIds.length > 1) return false;
-      return c.pruebaColorId === pruebaId;
-    } catch { return false; }
-  });
-  if (objetivo.length === 0) return;
-  await prisma.tareas.updateMany({
-    where: { id: { in: objetivo.map(t => t.id) } },
-    data: {
-      estatus: 'Atendido',
-      fecha_fin: new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })),
-    },
-  });
-  console.log(`[pruebasColor] ${objetivo.length} tarea(s) '${tipo}' cerradas por ${actorNombre} (prueba #${pruebaId})`);
+      if (Array.isArray(c.pruebaColorIds) && c.pruebaColorIds.length > 1) {
+        const ids = (c.pruebaColorIds as unknown[]).map(Number).filter(n => Number.isFinite(n) && n > 0);
+        if (esRevision && ids.includes(pruebaId)) batchConPrueba.push({ id: t.id, ids });
+        continue;
+      }
+      if (c.pruebaColorId === pruebaId) objetivo.push(t.id);
+    } catch { /* contenido de texto (Gestor de Artes) */ }
+  }
+  const fechaFin = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  if (objetivo.length > 0) {
+    await prisma.tareas.updateMany({
+      where: { id: { in: objetivo } },
+      data: { estatus: 'Atendido', fecha_fin: fechaFin },
+    });
+    console.log(`[pruebasColor] ${objetivo.length} tarea(s) '${tipo}' cerradas por ${actorNombre} (prueba #${pruebaId})`);
+    for (const id of objetivo) emitirTareaRevisionActualizada(id, 'Atendido');
+  }
+  // Jos 2026-12-30 (tickets Diseño 671/673): una Revisión batch se quedaba
+  // 'Pendiente' para siempre si alguna de sus pruebas se resolvía por otro
+  // camino (aprobación individual, otra tarea, etc.). Si ya no le queda
+  // ninguna prueba pendiente se cierra aquí con la misma regla que
+  // resolverEnBatch: alguna rechazada -> Rechazado; si no -> Atendido.
+  for (const b of batchConPrueba) {
+    const pruebas = await prisma.pruebas_color.findMany({
+      where: { id: { in: b.ids }, deleted_at: null },
+      select: { estatus: true },
+    });
+    if (pruebas.length === 0) continue;
+    if (pruebas.some(p => p.estatus === 'revision_artes' || p.estatus === 'solicitada')) continue;
+    const estatusFinal = pruebas.some(p => p.estatus === 'rechazada') ? 'Rechazado' : 'Atendido';
+    const r = await prisma.tareas.updateMany({
+      where: { id: b.id, estatus: { in: ESTATUS_ABIERTAS } },
+      data: { estatus: estatusFinal, fecha_fin: fechaFin },
+    });
+    if (r.count > 0) {
+      console.log(`[pruebasColor] Revisión batch #${b.id} cerrada (${estatusFinal}) por ${actorNombre}: ya no le quedan artes pendientes (prueba #${pruebaId})`);
+      emitirTareaRevisionActualizada(b.id, estatusFinal);
+    }
+  }
 }
 
 /**
