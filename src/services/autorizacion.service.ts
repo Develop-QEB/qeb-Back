@@ -134,6 +134,90 @@ async function getGerenteComercialParaSolicitud(
   return null;
 }
 
+// Roles que pueden ser el Director Comercial líder de una red para la dimensión
+// DCM: reciben la tarea 'Autorización DCM' SOLO de los asesores de su equipo
+// (equipo proposito 'filtro_autorizacion'). El 'Director Comercial General'
+// (Ricardo Carvajal) NO aprueba autorizaciones (matriz Comercial 2027), por eso
+// NO está en esta lista. Reestructura 2027 / Jos 2026-12-23.
+// Director Comercial General: NO autoriza; solo recibe avisos informativos
+// (p.ej. eliminación de circuitos, reestructura 2027).
+const DIRECTOR_COMERCIAL_GENERAL_ROLES = [
+  'Director Comercial General',
+  'Dirección Comercial General',
+  'Direccion Comercial General',
+];
+
+const DIRECTOR_COMERCIAL_DCM_ROLES = [
+  'Director Comercial',
+  'Dirección Comercial',
+  'Direccion Comercial',
+  'DCM',
+];
+
+/**
+ * Encuentra el Director Comercial líder del equipo (proposito
+ * 'filtro_autorizacion') al que pertenece el asesor de una solicitud. Espejo de
+ * getGerenteComercialParaSolicitud pero para la dimensión DCM: así cada Director
+ * Comercial aprueba SOLO las solicitudes de su red (reestructura 2027).
+ *
+ * Devuelve null si no se resuelve (asesor sin equipo de filtro, o equipo sin
+ * Director) — crearTareasAutorizacion hace fallback a "todos los directores".
+ */
+async function getDirectorComercialParaSolicitud(
+  solicitudId: number
+): Promise<{ id: number; nombre: string } | null> {
+  const sol = await prisma.solicitud.findFirst({
+    where: { id: solicitudId, deleted_at: null },
+    select: { asesor: true, usuario_id: true },
+  });
+  if (!sol) return null;
+
+  // 1) Resolver asesorId: por nombre exacto (solicitud.asesor) y fallback al creador.
+  let asesorId: number | null = null;
+  const asesorNombre = (sol.asesor || '').trim();
+  if (asesorNombre) {
+    const u = await prisma.usuario.findFirst({
+      where: { deleted_at: null, nombre: { equals: asesorNombre } },
+      select: { id: true },
+    });
+    if (u) asesorId = u.id;
+  }
+  if (!asesorId && sol.usuario_id) asesorId = sol.usuario_id;
+  if (!asesorId) return null;
+
+  // 2) Equipos del asesor con proposito 'filtro_autorizacion' (los de ruteo).
+  const equiposDelAsesor = await prisma.usuario_equipo.findMany({
+    where: {
+      usuario_id: asesorId,
+      equipo: { deleted_at: null, proposito: 'filtro_autorizacion' },
+    },
+    select: { equipo_id: true },
+  });
+  if (equiposDelAsesor.length === 0) return null;
+
+  // 3) Dentro de esos equipos, el miembro con rol de Director Comercial.
+  for (const eq of equiposDelAsesor) {
+    const directorMembership = await prisma.usuario_equipo.findFirst({
+      where: {
+        equipo_id: eq.equipo_id,
+        usuario: {
+          deleted_at: null,
+          user_role: { not: 'Gerente Comercial' },
+          OR: [
+            { user_role: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+            { puesto: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+          ],
+        },
+      },
+      include: { usuario: { select: { id: true, nombre: true } } },
+    });
+    if (directorMembership?.usuario) {
+      return { id: directorMembership.usuario.id, nombre: directorMembership.usuario.nombre };
+    }
+  }
+  return null;
+}
+
 /**
  * GC del asesor para el filtro DCM.
  *
@@ -594,14 +678,10 @@ export async function verificarCarasPendientes(idquote: string): Promise<{
   pendientesDg: number[];
   pendientesDcm: number[];
 }> {
-  console.log('[verificarCarasPendientes] Buscando caras con idquote:', idquote);
-
   const caras = await prisma.solicitudCaras.findMany({
     where: { idquote },
     select: { id: true, autorizacion_dg: true, autorizacion_dcm: true }
   });
-
-  console.log('[verificarCarasPendientes] Caras encontradas:', caras);
 
   // [2026-08-11] IMPORTANTE: esta función es de SOLO LECTURA y se invoca en MUCHOS
   // flujos (abrir la solicitud, cambiar estatus, guardar, sockets, etc.). Antes tenía
@@ -744,7 +824,10 @@ export async function crearTareasAutorizacion(
   pendientesDg: number[],
   pendientesDcm: number[],
   origen: 'solicitud' | 'propuesta' | 'campana' = 'solicitud',
-  campaniaId?: number
+  campaniaId?: number,
+  // Fallback manual (Opción 1, reestructura 2027): Director Comercial elegido en
+  // el select de Nueva Solicitud. SOLO se usa si el asesor NO tiene red con director.
+  directorDcmFallbackId?: number | null
 ): Promise<void> {
   console.log('[crearTareasAutorizacion] Iniciando con:', {
     solicitudId,
@@ -823,6 +906,25 @@ export async function crearTareasAutorizacion(
     select: { id: true, nombre: true, correo_electronico: true }
   });
 
+  // Ruteo DCM por red (reestructura Comercial 2027, Jos 2026-12-23): la
+  // autorización DCM se enruta al Director Comercial de la RED del asesor
+  // (miembro del equipo proposito 'filtro_autorizacion'), no a todos los
+  // directores a la vez. Así cada Director aprueba SOLO las solicitudes de su
+  // red. Marcos Barba pasó a Director Comercial normal con su propia red, por
+  // eso YA NO hay un slot DCM especial por base UDC: UDC se autoriza por red
+  // igual que CIMU/TRADE.
+  const directorComercial = await getDirectorComercialParaSolicitud(solicitudId);
+
+  // Fallback manual del "select" (Opción 1, Jos 2026-12-23): si el asesor NO tiene
+  // red con director, se usa el Director Comercial elegido a mano en Nueva
+  // Solicitud. Si tampoco hay, cae a `usuariosDcm` (todos) para no perder la tarea.
+  const directorDcmManual = (!directorComercial && directorDcmFallbackId)
+    ? await prisma.usuario.findFirst({
+        where: { id: Number(directorDcmFallbackId), deleted_at: null },
+        select: { id: true, nombre: true },
+      })
+    : null;
+
   // Gerente Comercial del asesor de la solicitud — filtro previo a DG.
   // Feedback 2026-07-17: cada asesor está en un equipo cuyo líder es su
   // Gerente Comercial (Vía Pública o Plazas). El Filtro Autorización DG va
@@ -836,6 +938,7 @@ export async function crearTareasAutorizacion(
   console.log('[crearTareasAutorizacion] Usuarios encontrados:', {
     usuariosDg,
     usuariosDcm,
+    directorComercial,
     gerenteComercial,
     gerenteComercialDcm,
   });
@@ -1012,7 +1115,7 @@ export async function crearTareasAutorizacion(
     let tareaDcmTipo: 'Filtro Autorización DCM' | 'Autorización DCM' = 'Autorización DCM';
     if (pendientesDcm.length > 0 && !existeTareaDcm) {
       const usarFiltroDcm = FILTRO_DCM_HABILITADO && gerenteComercialDcm !== null;
-      const asignadosDcm = usarFiltroDcm ? [gerenteComercialDcm!] : usuariosDcm;
+      const asignadosDcm = usarFiltroDcm ? [gerenteComercialDcm!] : (directorComercial ? [directorComercial] : (directorDcmManual ? [directorDcmManual] : usuariosDcm));
       if (asignadosDcm.length > 0) {
         tareaDcmTipo = usarFiltroDcm ? 'Filtro Autorización DCM' : 'Autorización DCM';
         const descDcm = usarFiltroDcm
@@ -1151,10 +1254,7 @@ export async function aprobarCaras(
       // Si DG acaba de aprobar y quedan pendientes DCM, crear tarea DCM
       if (tipoAutorizacion === 'dg' && pendientesDcm.length > 0) {
         console.log('[aprobarCaras] DG aprobó, creando tarea DCM para', pendientesDcm.length, 'circuito(s)');
-        const prop = await prisma.propuesta.findFirst({
-          where: { id: parseInt(propuestaId) },
-          select: { solicitud_id: true }
-        });
+        const prop = propParaSolicitud;
         if (prop) {
           await crearTareasAutorizacion(
             prop.solicitud_id,
@@ -1175,11 +1275,13 @@ export async function aprobarCaras(
     return { carasAprobadas: 0 };
   }
 
-  const propuesta = await prisma.propuesta.findFirst({
-    where: { id: parseInt(propuestaId) },
-    select: { solicitud_id: true }
-  });
-
+  // Jos 2026-12-17 (Asana 1221633948953924): las notificaciones al asesor y al
+  // gerente (tareas + sockets) corren después de responder. Antes el director
+  // esperaba 8-10 consultas que no cambian el resultado y el modal parecía
+  // trabado. Si algo falla aquí solo se registra en log (no afecta la aprobación).
+  const propuesta = propParaSolicitud;
+  setImmediate(async () => {
+   try {
   if (propuesta) {
     // Buscar la tarea de autorización original para saber quién la solicitó y el origen
     const tipoTareaAuth = tipoAutorizacion === 'dg' ? 'Autorización DG' : 'Autorización DCM';
@@ -1270,6 +1372,10 @@ export async function aprobarCaras(
       }
     }
   }
+   } catch (e) {
+     console.error('[aprobarCaras] post-proceso de notificaciones falló:', e);
+   }
+  });
 
   return { carasAprobadas: result.count };
 }
@@ -1325,6 +1431,10 @@ export async function rechazarSolicitud(
   // Crear notificación para quien solicitó la autorización (no necesariamente el creador de la solicitud)
   const tipoLabel = tipoAutorizacion === 'dg' ? 'Dirección General' : 'Dirección Comercial';
 
+  // Jos 2026-12-17 (Asana 1221633948953924): notificaciones en segundo plano
+  // (igual que en aprobarCaras) para responder rápido al director.
+  setImmediate(async () => {
+   try {
   // Buscar la tarea de autorización original para saber quién la solicitó y el origen
   const tareaOriginal = await prisma.tareas.findFirst({
     where: {
@@ -1414,6 +1524,10 @@ export async function rechazarSolicitud(
       }
     }
   }
+   } catch (e) {
+     console.error('[rechazarSolicitud] post-proceso de notificaciones falló:', e);
+   }
+  });
 
   return { carasRechazadas: updateResult.count };
 }
@@ -2365,6 +2479,10 @@ export const TIPO_FILTRO_ELIMINACION = 'Filtro Autorización Eliminación';
 export const TIPO_AUTORIZACION_ELIMINACION = 'Autorización Eliminación';
 // Tarea de aviso al asesor de que su circuito YA fue eliminado (tras aprobar).
 export const TIPO_AVISO_ELIMINACION = 'Aviso Eliminación';
+// Copia de SOLO LECTURA para el Director Comercial General (reestructura 2027):
+// ve la autorización completa pero no aprueba ni rechaza. Se cierra sola cuando
+// el Director Comercial de la red resuelve la tarea principal.
+export const TIPO_LECTURA_ELIMINACION = 'Autorización Eliminación (Solo lectura)';
 
 // Arma el detalle de los circuitos (catorcena, artículo, formato, caras, tarifa,
 // inversión) para tareas e historial. Debe llamarse ANTES de borrar las caras.
@@ -2499,8 +2617,8 @@ export async function ejecutarEliminacionCarasCampana(
   return { eliminadas: caraIds.length, reservas: reservasCount, circuitos: detalle.items, resumen: detalle.resumen };
 }
 
-/** Crea la tarea de autorización de eliminación (Filtro GC si el asesor tiene
- *  Gerente Comercial; si no, directo a DG). NO borra nada. Dedup: ignora caras
+/** Crea la tarea de autorización de eliminación para el Director Comercial de la
+ *  red del asesor (reestructura 2027) + aviso al Director Comercial General. NO borra nada. Dedup: ignora caras
  *  que ya tengan una tarea de eliminación abierta. */
 export async function crearAutorizacionEliminacionCampana(params: {
   campaniaId: number;
@@ -2508,10 +2626,14 @@ export async function crearAutorizacionEliminacionCampana(params: {
   solicitudId: number;
   caraIds: number[];
   solicitanteNombre: string;
+  // Quien pidió la eliminación: va como responsable/"Creador" de la tarea. La
+  // bandeja de autorizaciones filtra por id_asignado (el aprobador), así que no
+  // le aparece al asesor como pendiente propia.
+  solicitanteId?: number | null;
   resumen?: string;
   motivo?: string; // Nota de ELIMINACIÓN (por qué se borra) — viaja en la tarea → la ve el gerente y DG.
 }): Promise<{ tareaId: number; tipo: string; conFiltro: boolean; caras: number }> {
-  const { campaniaId, propuestaId, solicitudId, caraIds, solicitanteNombre, resumen, motivo } = params;
+  const { campaniaId, propuestaId, solicitudId, caraIds, solicitanteNombre, solicitanteId, resumen, motivo } = params;
 
   // Dedup vs tareas de eliminación abiertas de esta campaña.
   const abiertas = await prisma.tareas.findMany({
@@ -2531,7 +2653,6 @@ export async function crearAutorizacionEliminacionCampana(params: {
     return { tareaId: abiertas[0]?.id ?? 0, tipo: 'existente', conFiltro: false, caras: 0 };
   }
 
-  const gc = await getGerenteComercialParaSolicitud(solicitudId);
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
   const fechaFin = new Date(now.getTime());
   fechaFin.setDate(fechaFin.getDate() + 7);
@@ -2544,14 +2665,33 @@ export async function crearAutorizacionEliminacionCampana(params: {
     + (motivoTxt ? `\n\nMotivo de eliminación: ${motivoTxt}` : '')
     + (detalleCircuitos ? `\n\nCircuitos a eliminar:\n${detalleCircuitos}` : (resumen ? `\n${resumen}` : ''));
 
-  // [Solo Gerencia] La eliminación NUNCA va a DG: debe llegar al GERENTE de
-  // autorización del asesor (miembro del equipo con proposito 'filtro_autorizacion').
-  // Si el asesor no tiene gerente configurado, se BLOQUEA (no se escala a Dirección).
-  if (!gc) {
-    throw new Error('No se encontró Gerente de autorización para el asesor de esta campaña. Revisa su equipo de filtro de autorización.');
+  // Reestructura Comercial 2027 (IMU, dic-2026): la eliminación de circuitos
+  // (catorcenas pasadas y futuras) la autoriza el DIRECTOR COMERCIAL de la red
+  // del asesor (equipo proposito 'filtro_autorizacion'), ya NO el Gerente
+  // Comercial. UDC igual, por red (Akary quitó el caso especial de aeropuerto).
+  // Sin director en su red → a TODOS los Directores Comerciales para no perder
+  // la autorización. El Director Comercial General solo recibe un aviso.
+  const director = await getDirectorComercialParaSolicitud(solicitudId);
+  let responsables: { id: number; nombre: string }[];
+  if (director) {
+    responsables = [director];
+  } else {
+    responsables = await prisma.usuario.findMany({
+      where: {
+        deleted_at: null,
+        NOT: { user_role: 'Gerente Comercial' },
+        OR: [
+          { user_role: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+          { puesto: { in: DIRECTOR_COMERCIAL_DCM_ROLES } },
+        ],
+      },
+      select: { id: true, nombre: true },
+    });
   }
-  const responsables: { id: number; nombre: string }[] = [{ id: gc.id, nombre: gc.nombre }];
-  const tipoTarea: string = TIPO_FILTRO_ELIMINACION;
+  if (responsables.length === 0) {
+    throw new Error('No se encontró Director Comercial para autorizar la eliminación. Revisa la red (equipo de autorización) del asesor.');
+  }
+  const tipoTarea = TIPO_FILTRO_ELIMINACION;
 
   const tarea = await prisma.tareas.create({
     data: {
@@ -2559,8 +2699,8 @@ export async function crearAutorizacionEliminacionCampana(params: {
       titulo: tituloBase, // el gerente DECIDE (ya no es "filtro"), sin prefijo confuso
       descripcion: desc,
       estatus: 'Pendiente',
-      id_responsable: responsables[0].id,
-      responsable: responsables[0].nombre,
+      id_responsable: solicitanteId || responsables[0].id,
+      responsable: solicitanteId ? solicitanteNombre : responsables[0].nombre,
       id_solicitud: String(solicitudId),
       id_propuesta: String(propuestaId),
       campania_id: campaniaId,
@@ -2577,14 +2717,54 @@ export async function crearAutorizacionEliminacionCampana(params: {
       tipo: 'autorizacion_solicitud_campana',
       ref_id: campaniaId,
       accion: `${solicitanteNombre} solicitó autorización para eliminar ${caraIdsNuevas.length} circuito(s)`,
-      detalles: JSON.stringify({ tareaId: tarea.id, solicitanteNombre, caraIds: caraIdsNuevas, conFiltro: !!gc }),
+      detalles: JSON.stringify({ tareaId: tarea.id, solicitanteNombre, caraIds: caraIdsNuevas, conFiltro: !!director }),
     },
   });
+
+  // Tarea de autorización de SOLO LECTURA al Director Comercial General (no autoriza).
+  // Best-effort: si falla no tumba la solicitud de eliminación.
+  try {
+    const dcg = await prisma.usuario.findMany({
+      where: {
+        deleted_at: null,
+        OR: [
+          { user_role: { in: DIRECTOR_COMERCIAL_GENERAL_ROLES } },
+          { puesto: { in: DIRECTOR_COMERCIAL_GENERAL_ROLES } },
+        ],
+      },
+      select: { id: true, nombre: true },
+    });
+    for (const u of dcg) {
+      if (responsables.some((r) => r.id === u.id)) continue;
+      await prisma.tareas.create({
+        data: {
+          tipo: TIPO_LECTURA_ELIMINACION,
+          titulo: `${tituloBase} (solo lectura)`,
+          descripcion: `ℹ️ Solo para tu conocimiento, no requiere tu autorización. La autoriza ${responsables.map((r) => r.nombre).join(', ')} (Dirección Comercial).\n\n`
+            + desc,
+          estatus: 'Pendiente',
+          id_responsable: solicitanteId || u.id,
+          responsable: solicitanteId ? solicitanteNombre : u.nombre,
+          id_solicitud: String(solicitudId),
+          id_propuesta: String(propuestaId),
+          campania_id: campaniaId,
+          contenido: 'campana',
+          ids_reservas: caraIdsNuevas.join(','),
+          id_asignado: String(u.id),
+          asignado: u.nombre,
+          fecha_fin: fechaFin,
+        },
+      });
+      emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tipo: TIPO_LECTURA_ELIMINACION });
+    }
+  } catch (e) {
+    console.error('[crearAutorizacionEliminacionCampana] aviso a Director Comercial General falló:', e);
+  }
 
   emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId: tarea.id, tipo: tipoTarea });
   emitToAll(SOCKET_EVENTS.TAREA_CREADA, { tareaId: tarea.id, tipo: tipoTarea });
 
-  return { tareaId: tarea.id, tipo: tipoTarea, conFiltro: !!gc, caras: caraIdsNuevas.length };
+  return { tareaId: tarea.id, tipo: tipoTarea, conFiltro: !!director, caras: caraIdsNuevas.length };
 }
 
 /** Aprueba una tarea de eliminación → EJECUTA el borrado directo. El GERENTE decide
@@ -2627,11 +2807,12 @@ export async function aprobarEliminacionCampana(
 
   const res = await ejecutarEliminacionCarasCampana(caraIds, solicitanteNombre, aprobadorNombre);
   await prisma.tareas.update({ where: { id: tareaId }, data: { estatus: 'Atendido' } });
+  await cerrarCopiasLecturaEliminacion(tarea, 'Atendido');
   await prisma.historial.create({
     data: {
       tipo: 'autorizacion_solicitud_campana',
       ref_id: tarea.campania_id || 0,
-      accion: `${aprobadorNombre} (Gerencia) aprobó la eliminación de ${res.eliminadas} circuito(s)`,
+      accion: `${aprobadorNombre} (Dirección Comercial) aprobó la eliminación de ${res.eliminadas} circuito(s)`,
       detalles: JSON.stringify({
         tareaId,
         eliminadas: res.eliminadas,
@@ -2661,7 +2842,7 @@ export async function aprobarEliminacionCampana(
           titulo: `Circuito(s) eliminado(s) — Campaña #${tarea.campania_id}`,
           descripcion:
             `✅ Se autorizó y eliminó ${res.eliminadas} circuito(s) que solicitaste de la Campaña #${tarea.campania_id}`
-            + ` (autorizó ${aprobadorNombre}, Gerencia).`
+            + ` (autorizó ${aprobadorNombre}, Dirección Comercial).`
             + (res.resumen ? `\n\nCircuitos eliminados:\n${res.resumen}` : '')
             + ((comentario || '').trim() ? `\n\nComentario: ${(comentario || '').trim()}` : ''),
           estatus: 'Pendiente',
@@ -2714,6 +2895,7 @@ export async function rechazarEliminacionCampana(
   const destinatarioNombre = solicitud?.nombre_usuario || '';
   const nCircuitos = (tarea.ids_reservas || '').split(',').map(s => s.trim()).filter(Boolean).length;
 
+  await cerrarCopiasLecturaEliminacion(tarea, 'Rechazado');
   await prisma.$transaction(async (tx) => {
     await tx.tareas.update({ where: { id: tareaId }, data: { estatus: 'Rechazado' } });
     if (destinatarioId) {
@@ -2721,7 +2903,7 @@ export async function rechazarEliminacionCampana(
         data: {
           tipo: 'Rechazo Eliminación',
           titulo: `Eliminación rechazada — Campaña #${tarea.campania_id}`,
-          descripcion: `Tu solicitud para eliminar ${nCircuitos} circuito(s) de la Campaña #${tarea.campania_id} fue RECHAZADA por ${rechazadorNombre} (Gerencia). Motivo: ${motivoLimpio}.`,
+          descripcion: `Tu solicitud para eliminar ${nCircuitos} circuito(s) de la Campaña #${tarea.campania_id} fue RECHAZADA por ${rechazadorNombre} (Dirección Comercial). Motivo: ${motivoLimpio}.`,
           estatus: 'Pendiente',
           id_responsable: destinatarioId,
           responsable: destinatarioNombre,
@@ -2746,6 +2928,28 @@ export async function rechazarEliminacionCampana(
   });
   emitToAll(SOCKET_EVENTS.NOTIFICACION_NUEVA, { tareaId, tipo: 'Rechazo Eliminación' });
   emitToAll(SOCKET_EVENTS.TAREA_CREADA, { tareaId, tipo: 'Rechazo Eliminación' });
+}
+
+/** Cierra la(s) copia(s) de solo lectura del Director Comercial General ligadas
+ *  a la tarea principal (misma campaña + mismos circuitos). Best-effort. */
+async function cerrarCopiasLecturaEliminacion(
+  tarea: { campania_id: number | null; ids_reservas: string | null },
+  estatus: 'Atendido' | 'Rechazado'
+): Promise<void> {
+  if (!tarea.campania_id || !tarea.ids_reservas) return;
+  try {
+    await prisma.tareas.updateMany({
+      where: {
+        tipo: TIPO_LECTURA_ELIMINACION,
+        campania_id: tarea.campania_id,
+        ids_reservas: tarea.ids_reservas,
+        estatus: { notIn: ['Atendido', 'Cancelado', 'Rechazado'] },
+      },
+      data: { estatus },
+    });
+  } catch (e) {
+    console.error('[eliminación] no se pudieron cerrar las copias de solo lectura:', e);
+  }
 }
 
 /** ¿La tarea es de autorización de eliminación (filtro o DG)? Para ramificar

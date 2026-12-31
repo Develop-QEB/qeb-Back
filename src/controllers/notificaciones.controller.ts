@@ -18,6 +18,39 @@ import nodemailer from 'nodemailer';
 import { logHistorial } from '../utils/historial';
 import { hasFullVisibility, hasTeamVisibility, getTeamMemberIds, getVisibleCampanaIds, getVisiblePropuestaIds } from '../utils/permissions';
 
+// Jos 2026-12-29 (tickets Diseño 673/674/675): una tarea de Revisión de artes
+// se cierra SOLO al aprobar/rechazar sus artes (modal de Prueba de Color /
+// Revisión Anticipada o el Gestor de Artes). Cerrarla desde el preview, el
+// tablero o la acción masiva la dejaba "Atendida" con artes pendientes y el
+// flujo roto. Estos endpoints genéricos ahora la rechazan.
+const ESTATUS_CIERRE_GENERICO = new Set(['Atendido', 'Atendida', 'Completado', 'Completada', 'Finalizada', 'Finalizado', 'Cerrada', 'Cerrado', 'Aprobado', 'Aprobada']);
+const TIPOS_REVISION_ARTES = new Set(['Revisión de artes', 'Revision de artes']);
+function idsPruebasDeContenido(contenido: string | null): number[] {
+  if (!contenido) return [];
+  try {
+    const c = JSON.parse(contenido);
+    if (c && Array.isArray(c.pruebaColorIds)) return (c.pruebaColorIds as unknown[]).map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (c && Number(c.pruebaColorId) > 0) return [Number(c.pruebaColorId)];
+  } catch { /* contenido de texto (Gestor de Artes) */ }
+  return [];
+}
+// Devuelve el motivo de bloqueo si la tarea es una Revisión de artes que no
+// debe cerrarse desde aquí; null si se puede continuar.
+async function motivoBloqueoCierreRevision(tarea: { tipo: string | null; contenido: string | null }): Promise<string | null> {
+  if (!TIPOS_REVISION_ARTES.has(String(tarea.tipo || ''))) return null;
+  const ids = idsPruebasDeContenido(tarea.contenido);
+  if (ids.length === 0) {
+    return 'Las tareas de Revisión de artes se cierran al aprobar o rechazar sus artes desde la propia tarea, no desde aquí.';
+  }
+  const pendientes = await prisma.pruebas_color.count({
+    where: { id: { in: ids }, deleted_at: null, estatus: { in: ['revision_artes', 'solicitada'] } },
+  });
+  if (pendientes > 0) {
+    return `Esta revisión tiene ${pendientes} arte(s) sin aprobar o rechazar. Atiéndela desde "Ver Prueba de Color" para cerrarla.`;
+  }
+  return null;
+}
+
 // Estatus que cuentan como "resueltos": no entran al badge de la campanita ni
 // al filtro "sin finalizar" / "no leídas" de la lista. Fuente única de verdad
 // para que el conteo del header y el de la página no se descuadren.
@@ -165,7 +198,8 @@ export class NotificacionesController {
       if (userRole === 'Diseñadores' || userRole === 'Coordinador de Diseño') {
         const disenoWhitelist = {
           OR: [
-            { tipo: { in: ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección'] } },
+            // Jos 2026-12-17 (Asana 1221633948953921): la Corrección ya no es de Diseño.
+            { tipo: { in: ['Revision de artes', 'Revisión de artes'] } },
             {
               AND: [
                 { tipo: 'Notificación' },
@@ -790,6 +824,18 @@ export class NotificacionesController {
       if (archivo !== undefined) updateData.archivo = archivo;
       if (evidencia !== undefined) updateData.evidencia = evidencia;
 
+      // Jos 2026-12-29 (tickets Diseño): no cerrar Revisiones de artes por aquí.
+      if (estatus !== undefined && ESTATUS_CIERRE_GENERICO.has(String(estatus))) {
+        const previa = await prisma.tareas.findUnique({ where: { id: parseInt(id) }, select: { tipo: true, contenido: true } });
+        if (previa) {
+          const motivo = await motivoBloqueoCierreRevision(previa);
+          if (motivo) {
+            res.status(400).json({ success: false, error: motivo });
+            return;
+          }
+        }
+      }
+
       const tarea = await prisma.tareas.update({
         where: { id: parseInt(id) },
         data: updateData,
@@ -1116,16 +1162,33 @@ export class NotificacionesController {
         return;
       }
 
-      const result = await prisma.tareas.updateMany({
-        where: { id: { in: idsLimpios } },
-        data: { estatus },
-      });
+      // Jos 2026-12-29 (tickets Diseño 674/675): la acción masiva no cierra
+      // Revisiones de artes; se omiten y se le informa al cliente cuáles.
+      const omitidas: number[] = [];
+      let idsAplicar = idsLimpios;
+      if (ESTATUS_CIERRE_GENERICO.has(estatus)) {
+        const revisiones = await prisma.tareas.findMany({
+          where: { id: { in: idsLimpios }, tipo: { in: [...TIPOS_REVISION_ARTES] } },
+          select: { id: true, tipo: true, contenido: true },
+        });
+        for (const t of revisiones) {
+          if (await motivoBloqueoCierreRevision(t)) omitidas.push(t.id);
+        }
+        idsAplicar = idsLimpios.filter(n => !omitidas.includes(n));
+      }
 
-      emitToAll(SOCKET_EVENTS.NOTIFICACION_LEIDA, { ids: idsLimpios, estatus });
+      const result = idsAplicar.length > 0
+        ? await prisma.tareas.updateMany({
+            where: { id: { in: idsAplicar } },
+            data: { estatus },
+          })
+        : { count: 0 };
+
+      if (idsAplicar.length > 0) emitToAll(SOCKET_EVENTS.NOTIFICACION_LEIDA, { ids: idsAplicar, estatus });
 
       // `data` es obligatorio: el cliente valida `response.data.data` y lanzaba
       // "Error en bulk update" aunque el UPDATE sí se hubiera aplicado.
-      res.json({ success: true, data: { affected: result.count }, affected: result.count });
+      res.json({ success: true, data: { affected: result.count, omitidas }, affected: result.count, omitidas });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al actualizar bulk';
       res.status(500).json({ success: false, error: message });
@@ -1261,7 +1324,8 @@ export class NotificacionesController {
       if (userRole === 'Diseñadores' || userRole === 'Coordinador de Diseño') {
         const disenoWhitelist = {
           OR: [
-            { tipo: { in: ['Revision de artes', 'Revisión de artes', 'Correccion', 'Corrección'] } },
+            // Jos 2026-12-17 (Asana 1221633948953921): la Corrección ya no es de Diseño.
+            { tipo: { in: ['Revision de artes', 'Revisión de artes'] } },
             {
               AND: [
                 { tipo: 'Notificación' },
@@ -1733,32 +1797,40 @@ export class NotificacionesController {
         return;
       }
 
-      // Guardar historial de aprobación (con usuarioRol para auditoria admin)
-      const propuestaId = parseInt(idquote);
-      if (!isNaN(propuestaId)) {
-        await logHistorial({
-          tipo: 'autorizacion_aprobacion',
-          refId: propuestaId,
-          accion: `Aprobación ${tipo.toUpperCase()} por ${userName}`,
-          usuario: userName,
-          usuarioId: userId,
-          usuarioRol: req.user?.rol,
-          origen: 'autorizacion',
-          extras: {
-            tipo: tipo.toUpperCase(),
-            carasAprobadas: result.carasAprobadas,
-            aprobadoPor: userName,
-          },
-        });
-
-        emitToAll(SOCKET_EVENTS.AUTORIZACION_APROBADA, { propuestaId, idquote });
-      }
-
+      // Jos 2026-12-17 (Asana 1221633948953924): responder primero; el historial
+      // y el socket se procesan en segundo plano para que el modal del director
+      // no se quede "trabado" esperando.
       res.json({
         success: true,
         message: `${result.carasAprobadas} circuito(s) aprobado(s) exitosamente`,
         data: result,
       });
+
+      const propuestaId = parseInt(idquote);
+      if (!isNaN(propuestaId)) {
+        setImmediate(async () => {
+          try {
+            // Guardar historial de aprobación (con usuarioRol para auditoria admin)
+            await logHistorial({
+              tipo: 'autorizacion_aprobacion',
+              refId: propuestaId,
+              accion: `Aprobación ${tipo.toUpperCase()} por ${userName}`,
+              usuario: userName,
+              usuarioId: userId,
+              usuarioRol: req.user?.rol,
+              origen: 'autorizacion',
+              extras: {
+                tipo: tipo.toUpperCase(),
+                carasAprobadas: result.carasAprobadas,
+                aprobadoPor: userName,
+              },
+            });
+            emitToAll(SOCKET_EVENTS.AUTORIZACION_APROBADA, { propuestaId, idquote });
+          } catch (e) {
+            console.error('[aprobarAutorizacion] post-proceso falló:', e);
+          }
+        });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al aprobar autorización';
       res.status(500).json({
@@ -1936,28 +2008,35 @@ export class NotificacionesController {
         return;
       }
 
-      // Guardar historial de rechazo (con usuarioRol para auditoria admin)
-      await logHistorial({
-        tipo: 'autorizacion_rechazo',
-        refId: propuestaId,
-        accion: `Rechazo ${tipoAutorizacion.toUpperCase()} por ${userName}`,
-        usuario: userName,
-        usuarioId: userId,
-        usuarioRol: req.user?.rol,
-        origen: 'autorizacion',
-        extras: {
-          tipo: tipoAutorizacion.toUpperCase(),
-          motivo: comentario,
-          rechazadoPor: userName,
-        },
-      });
-
-      // Emit socket event for real-time updates
-      emitToAll(SOCKET_EVENTS.AUTORIZACION_RECHAZADA, { propuestaId, idquote });
-
+      // Jos 2026-12-17 (Asana 1221633948953924): responder primero; historial y
+      // socket en segundo plano.
       res.json({
         success: true,
         message: 'Solicitud rechazada exitosamente',
+      });
+
+      setImmediate(async () => {
+        try {
+          // Guardar historial de rechazo (con usuarioRol para auditoria admin)
+          await logHistorial({
+            tipo: 'autorizacion_rechazo',
+            refId: propuestaId,
+            accion: `Rechazo ${tipoAutorizacion.toUpperCase()} por ${userName}`,
+            usuario: userName,
+            usuarioId: userId,
+            usuarioRol: req.user?.rol,
+            origen: 'autorizacion',
+            extras: {
+              tipo: tipoAutorizacion.toUpperCase(),
+              motivo: comentario,
+              rechazadoPor: userName,
+            },
+          });
+          // Emit socket event for real-time updates
+          emitToAll(SOCKET_EVENTS.AUTORIZACION_RECHAZADA, { propuestaId, idquote });
+        } catch (e) {
+          console.error('[rechazarAutorizacion] post-proceso falló:', e);
+        }
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al rechazar solicitud';

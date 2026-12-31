@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import prisma from '../utils/prisma';
+import { Prisma } from '@prisma/client';
 import { emitToAll, SOCKET_EVENTS } from '../config/socket';
 import { logHistorial } from '../utils/historial';
 
@@ -963,6 +964,71 @@ interface ActualizarEstatusInput {
   enlace_adjunto?: string | null;
 }
 
+// Jos 2026-12-30: estatus en los que una Revisión todavía se puede resolver.
+// Incluye 'Aprobada' porque así quedaban por error las revisiones al aprobar
+// la propuesta y Diseño todavía tiene que poder atender sus artes.
+const ESTATUS_REVISION_ABIERTA = ['Pendiente', 'En proceso', 'En Proceso', 'Activo', 'Aprobada'];
+
+// Historial del cambio de estatus de una prueba (mismo texto que
+// actualizarEstatusPruebaColor).
+async function registrarHistorialEstatusPrueba(
+  prueba: { id: number; version: number; sc_id: number; propuesta_id: number },
+  antes: string,
+  nuevoEstatus: string,
+  userId: number,
+  userNombre: string,
+  comentario?: string,
+) {
+  const comentarioTrim = (comentario || '').trim();
+  const accionHistorial = comentarioTrim
+    ? `Prueba de color v${prueba.version} → '${nuevoEstatus}' (circuito #${prueba.sc_id}) — Motivo: ${comentarioTrim}`
+    : `Prueba de color v${prueba.version} → '${nuevoEstatus}' (circuito #${prueba.sc_id})`;
+  await logHistorial({
+    tipo: 'Propuesta',
+    refId: prueba.propuesta_id,
+    accion: accionHistorial,
+    usuario: userNombre,
+    usuarioId: userId,
+    origen: 'pruebas_color',
+    cambios: [{ campo: 'estatus', label: 'Estatus prueba color', antes, despues: nuevoEstatus }],
+    extras: { pruebaId: prueba.id, scId: prueba.sc_id, ...(comentarioTrim ? { comentario: comentarioTrim } : {}) },
+  });
+}
+
+// Jos 2026-12-30 (tickets Diseño): transición de una prueba DENTRO de una
+// transacción, con la fila bloqueada. Si la prueba ya está en el estatus
+// pedido (reintento después de un error) no falla: devuelve cambio=false para
+// que solo se registre en la tarea la resolución que faltaba.
+async function transicionarPruebaTx(
+  tx: Prisma.TransactionClient,
+  pruebaId: number,
+  nuevoEstatus: EstatusPruebaColor,
+  extra: { archivo?: string; referencia?: string },
+) {
+  const filas = await tx.$queryRaw<{ id: number }[]>`SELECT id FROM pruebas_color WHERE id = ${pruebaId} AND deleted_at IS NULL FOR UPDATE`;
+  if (filas.length === 0) throw new Error('Prueba no encontrada');
+  const prueba = await tx.pruebas_color.findUnique({ where: { id: pruebaId } });
+  if (!prueba) throw new Error('Prueba no encontrada');
+  const antes = prueba.estatus as EstatusPruebaColor;
+  const data: Prisma.pruebas_colorUpdateInput = {};
+  if (extra.archivo) data.archivo = extra.archivo;
+  // Release: pruebas_color todavia no tiene la columna referencia; la referencia
+  // (si llegara) solo queda en la evidencia de la tarea.
+  let cambio = false;
+  if (antes !== nuevoEstatus) {
+    const permitidas = TRANSICIONES[antes] || [];
+    if (!permitidas.includes(nuevoEstatus)) {
+      throw new Error(`Este arte ya está como '${antes}' y no se puede pasar a '${nuevoEstatus}'. Recarga la tarea para ver su estado actual.`);
+    }
+    data.estatus = nuevoEstatus;
+    cambio = true;
+  }
+  const actualizada = Object.keys(data).length > 0
+    ? await tx.pruebas_color.update({ where: { id: pruebaId }, data })
+    : prueba;
+  return { prueba: actualizada, antes, cambio };
+}
+
 export async function actualizarEstatusPruebaColor(input: ActualizarEstatusInput) {
   const { pruebaId, nuevoEstatus, userId, userNombre, comentario, archivo_adjunto, enlace_adjunto } = input;
   if (!ESTATUS_VALIDOS.includes(nuevoEstatus)) {
@@ -1044,6 +1110,9 @@ export async function aplicarHooksEstatus(
     comentario?: string;
     archivo_adjunto?: string | null;
     enlace_adjunto?: string | null;
+    // Jos 2026-12-30 (Asana 1216760439486661): referencia que Diseño adjunta al
+    // aprobar/rechazar (no reemplaza el arte).
+    referencia_adjunto?: string | null;
     // Jos 2026-11-27: en batch, las tareas Seguimiento (aprobadas) y
     // Prueba de Color aviso (rechazadas) NO se crean 1-a-1 por prueba —
     // resolverEnBatch las crea AGRUPADAS por estatus al final para evitar
@@ -1051,7 +1120,7 @@ export async function aplicarHooksEstatus(
     skipTareasAgregadas?: boolean;
   },
 ) {
-  const { userId, userNombre, comentario, archivo_adjunto, enlace_adjunto, skipTareasAgregadas } = input;
+  const { userId, userNombre, comentario, archivo_adjunto, enlace_adjunto, referencia_adjunto, skipTareasAgregadas } = input;
   const comentarioTrim = (comentario || '').trim();
   const pruebaId = prueba.id;
 
@@ -1065,6 +1134,7 @@ export async function aplicarHooksEstatus(
           comentario: comentarioTrim,
           archivo_adjunto,
           enlace_adjunto,
+          referencia: referencia_adjunto,
         });
       }
       // Jos 2026-11-12: cerrar notificaciones Pendientes asociadas a esta
@@ -1117,6 +1187,7 @@ export async function aplicarHooksEstatus(
       comentario: comentarioTrim,
       archivo_adjunto,
       enlace_adjunto,
+      referencia_adjunto,
     });
   }
 
@@ -1142,8 +1213,10 @@ async function notificarActualizacionEstatus(input: {
   // Jos 2026-10-12: adjuntos opcionales del rechazo (archivo/link).
   archivo_adjunto?: string | null;
   enlace_adjunto?: string | null;
+  // Jos 2026-12-30: referencia adjunta por Diseño (no reemplaza el arte).
+  referencia_adjunto?: string | null;
 }) {
-  const { prueba, nuevoEstatus, actor, actorId, comentario, archivo_adjunto, enlace_adjunto } = input;
+  const { prueba, nuevoEstatus, actor, actorId, comentario, archivo_adjunto, enlace_adjunto, referencia_adjunto } = input;
   // Jos 2026-11-27: en rechazos siempre se crea la tarea de aviso al creador
   // (aunque el revisor sea el mismo que la creó — p.ej. al probar), para que
   // quede en Mis Tareas la acción "subir nueva versión". En otros estatus se
@@ -1230,6 +1303,7 @@ async function notificarActualizacionEstatus(input: {
         // drawer del creador los muestra junto al motivo.
         ...(archivo_adjunto ? { archivoAdjunto: archivo_adjunto } : {}),
         ...(enlace_adjunto ? { enlaceAdjunto: enlace_adjunto } : {}),
+        ...(referencia_adjunto ? { referenciaAdjunta: referencia_adjunto } : {}),
       }),
       fecha_inicio: now,
       fecha_fin: fechaFin,
@@ -1344,7 +1418,7 @@ async function crearTareaSeguimiento(
   actorNombre: string,
   // Jos 2026-10-29: motivo + archivo + enlace de la aprobacion RA (si vienen)
   // para que el analista los vea en la tarea Seguimiento.
-  aprobacion?: { comentario?: string; archivo_adjunto?: string | null; enlace_adjunto?: string | null },
+  aprobacion?: { comentario?: string; archivo_adjunto?: string | null; enlace_adjunto?: string | null; referencia?: string | null },
 ) {
   const sc = await prisma.solicitudCaras.findFirst({
     where: { id: prueba.sc_id },
@@ -1396,6 +1470,7 @@ async function crearTareaSeguimiento(
         ...(motivoAprobacion ? { motivoAprobacion } : {}),
         ...(aprobacion?.archivo_adjunto ? { aprobacionArchivo: aprobacion.archivo_adjunto } : {}),
         ...(aprobacion?.enlace_adjunto ? { aprobacionEnlace: aprobacion.enlace_adjunto } : {}),
+        ...(aprobacion?.referencia ? { referenciaAdjunta: aprobacion.referencia } : {}),
       }),
       fecha_inicio: now,
       fecha_fin: fechaFin,
@@ -1429,6 +1504,7 @@ async function crearTareaSeguimientoAgrupada(
       comentario: typeof r?.comentario === 'string' ? r.comentario as string : undefined,
       archivo_adjunto: typeof r?.archivoAdjunto === 'string' ? r.archivoAdjunto as string : null,
       enlace_adjunto: typeof r?.enlaceAdjunto === 'string' ? r.enlaceAdjunto as string : null,
+      referencia: typeof r?.referenciaAdjunta === 'string' ? r.referenciaAdjunta as string : null,
     });
   }
 
@@ -1467,6 +1543,7 @@ async function crearTareaSeguimientoAgrupada(
       motivoAprobacion: typeof r?.comentario === 'string' ? (r.comentario as string).trim() || null : null,
       aprobacionArchivo: typeof r?.archivoAdjunto === 'string' ? r.archivoAdjunto as string : null,
       aprobacionEnlace: typeof r?.enlaceAdjunto === 'string' ? r.enlaceAdjunto as string : null,
+      referenciaAdjunta: typeof r?.referenciaAdjunta === 'string' ? r.referenciaAdjunta as string : null,
     };
   });
 
@@ -1555,6 +1632,7 @@ async function crearTareaRechazoAgrupada(
       comentario: typeof r?.comentario === 'string' ? r.comentario as string : undefined,
       archivo_adjunto: typeof r?.archivoAdjunto === 'string' ? r.archivoAdjunto as string : null,
       enlace_adjunto: typeof r?.enlaceAdjunto === 'string' ? r.enlaceAdjunto as string : null,
+      referencia_adjunto: typeof r?.referenciaAdjunta === 'string' ? r.referenciaAdjunta as string : null,
     });
   }
 
@@ -1593,6 +1671,7 @@ async function crearTareaRechazoAgrupada(
       motivoRechazo: typeof r?.comentario === 'string' ? (r.comentario as string).trim() || null : null,
       archivoAdjunto: typeof r?.archivoAdjunto === 'string' ? r.archivoAdjunto as string : null,
       enlaceAdjunto: typeof r?.enlaceAdjunto === 'string' ? r.enlaceAdjunto as string : null,
+      referenciaAdjunta: typeof r?.referenciaAdjunta === 'string' ? r.referenciaAdjunta as string : null,
     };
   });
 
@@ -1654,33 +1733,63 @@ async function crearTareaRechazoAgrupada(
 // revisión de artes. El filtro de "abiertas" NO incluye 'Atendido' (si ya
 // está cerrada, nada que hacer).
 async function cerrarTareaAsociada(pruebaId: number, tipo: string, actorNombre: string) {
+  const ESTATUS_ABIERTAS = ['Pendiente', 'En proceso', 'En Proceso', 'Activo'];
   const tareas = await prisma.tareas.findMany({
     where: {
       tipo,
-      estatus: { in: ['Pendiente', 'En proceso', 'En Proceso', 'Activo'] },
+      estatus: { in: ESTATUS_ABIERTAS },
     },
     select: { id: true, contenido: true },
   });
-  const objetivo = tareas.filter(t => {
-    if (!t.contenido) return false;
+  const esRevision = tipo === 'Revisión de artes' || tipo === 'Revision de artes';
+  const objetivo: number[] = [];
+  const batchConPrueba: { id: number; ids: number[] }[] = [];
+  for (const t of tareas) {
+    if (!t.contenido) continue;
     try {
       const c = JSON.parse(t.contenido);
       // Jos 2026-11-24: tareas batch de Revisión (N pruebas en pruebaColorIds)
       // se cierran por resolverEnBatch cuando TODAS están resueltas. Evitamos
       // cerrarlas prematuramente desde el hook por cada prueba individual.
-      if (Array.isArray(c.pruebaColorIds) && c.pruebaColorIds.length > 1) return false;
-      return c.pruebaColorId === pruebaId;
-    } catch { return false; }
-  });
-  if (objetivo.length === 0) return;
-  await prisma.tareas.updateMany({
-    where: { id: { in: objetivo.map(t => t.id) } },
-    data: {
-      estatus: 'Atendido',
-      fecha_fin: new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' })),
-    },
-  });
-  console.log(`[pruebasColor] ${objetivo.length} tarea(s) '${tipo}' cerradas por ${actorNombre} (prueba #${pruebaId})`);
+      if (Array.isArray(c.pruebaColorIds) && c.pruebaColorIds.length > 1) {
+        const ids = (c.pruebaColorIds as unknown[]).map(Number).filter(n => Number.isFinite(n) && n > 0);
+        if (esRevision && ids.includes(pruebaId)) batchConPrueba.push({ id: t.id, ids });
+        continue;
+      }
+      if (c.pruebaColorId === pruebaId) objetivo.push(t.id);
+    } catch { /* contenido de texto (Gestor de Artes) */ }
+  }
+  const fechaFin = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  if (objetivo.length > 0) {
+    await prisma.tareas.updateMany({
+      where: { id: { in: objetivo } },
+      data: { estatus: 'Atendido', fecha_fin: fechaFin },
+    });
+    console.log(`[pruebasColor] ${objetivo.length} tarea(s) '${tipo}' cerradas por ${actorNombre} (prueba #${pruebaId})`);
+    for (const id of objetivo) emitirTareaRevisionActualizada(id, 'Atendido');
+  }
+  // Jos 2026-12-30 (tickets Diseño 671/673): una Revisión batch se quedaba
+  // 'Pendiente' para siempre si alguna de sus pruebas se resolvía por otro
+  // camino (aprobación individual, otra tarea, etc.). Si ya no le queda
+  // ninguna prueba pendiente se cierra aquí con la misma regla que
+  // resolverEnBatch: alguna rechazada -> Rechazado; si no -> Atendido.
+  for (const b of batchConPrueba) {
+    const pruebas = await prisma.pruebas_color.findMany({
+      where: { id: { in: b.ids }, deleted_at: null },
+      select: { estatus: true },
+    });
+    if (pruebas.length === 0) continue;
+    if (pruebas.some(p => p.estatus === 'revision_artes' || p.estatus === 'solicitada')) continue;
+    const estatusFinal = pruebas.some(p => p.estatus === 'rechazada') ? 'Rechazado' : 'Atendido';
+    const r = await prisma.tareas.updateMany({
+      where: { id: b.id, estatus: { in: ESTATUS_ABIERTAS } },
+      data: { estatus: estatusFinal, fecha_fin: fechaFin },
+    });
+    if (r.count > 0) {
+      console.log(`[pruebasColor] Revisión batch #${b.id} cerrada (${estatusFinal}) por ${actorNombre}: ya no le quedan artes pendientes (prueba #${pruebaId})`);
+      emitirTareaRevisionActualizada(b.id, estatusFinal);
+    }
+  }
 }
 
 /**
@@ -1751,6 +1860,19 @@ export async function listarTareasAsociadas(pruebaId: number) {
  *   - 'finalizar' sobre Seguimiento Prueba de color → marca tarea
  *     Finalizada + llama al hook que pone prueba en 'aprobada'.
  */
+// Jos 2026-12-29 (tickets Diseño 671/673): al resolver/cerrar una tarea de
+// Revisión desde el modal, los listados de Tareas de los demás clientes no se
+// enteraban (no se emitía socket) y la tarea seguía viéndose Pendiente hasta
+// recargar. Se avisa igual que lo hace el resto del módulo de tareas.
+function emitirTareaRevisionActualizada(tareaId: number, estatus: string): void {
+  try {
+    emitToAll(SOCKET_EVENTS.TAREA_ACTUALIZADA, { tareaId, estatus, origen: 'pruebas_color' });
+    emitToAll(SOCKET_EVENTS.NOTIFICACION_LEIDA, { ids: [tareaId], estatus });
+  } catch (e) {
+    console.error('[pruebasColor] emitirTareaRevisionActualizada falló:', e);
+  }
+}
+
 export async function resolverTareaAsociada(input: {
   pruebaId: number;
   tareaId: number;
@@ -1760,6 +1882,9 @@ export async function resolverTareaAsociada(input: {
   // el revisor justifique mejor y el creador vea referencia en su notif.
   archivo_adjunto?: string | null;
   enlace_adjunto?: string | null;
+  // Jos 2026-12-30 (Asana 1216760439486661): referencia que Diseño adjunta al
+  // aprobar/rechazar. A diferencia de archivo_adjunto NO reemplaza el arte.
+  referencia_adjunto?: string | null;
   userId: number;
   userNombre: string;
   // Jos 2026-11-24: cuando la tarea de Revisión agrupa N pruebas (batch),
@@ -1767,7 +1892,7 @@ export async function resolverTareaAsociada(input: {
   // array. Si la tarea es individual (contenido.pruebaColorId) se ignora.
   pruebaIdObjetivo?: number;
 }): Promise<{ tareaId: number; nuevoEstatus: string }> {
-  const { pruebaId, tareaId, accion, comentario, archivo_adjunto, enlace_adjunto, userId, userNombre, pruebaIdObjetivo } = input;
+  const { pruebaId, tareaId, accion, comentario, archivo_adjunto, enlace_adjunto, referencia_adjunto, userId, userNombre, pruebaIdObjetivo } = input;
 
   const tarea = await prisma.tareas.findUnique({ where: { id: tareaId } });
   if (!tarea) throw new Error('Tarea no encontrada');
@@ -1806,13 +1931,17 @@ export async function resolverTareaAsociada(input: {
 
   // Helper: persiste el comentario de resolucion (y/o adjuntos opcionales)
   // en tarea.evidencia (JSON). Si no hay nada que persistir devuelve undefined.
-  const buildEvidenciaConComentario = (): string | undefined => {
+  // Jos 2026-12-30: recibe la evidencia leída DENTRO de la transacción (fila
+  // bloqueada), no la copia que se leyó al inicio, para no pisar cambios.
+  const buildEvidenciaConComentario = (baseRaw: string | null): string | undefined => {
     const texto = (comentario || '').trim();
-    if (!texto && !archivo_adjunto && !enlace_adjunto) return undefined;
+    const referenciaTrim = (referencia_adjunto || '').trim();
+    if (!texto && !archivo_adjunto && !enlace_adjunto && !referenciaTrim) return undefined;
     const base: Record<string, unknown> = (() => {
-      if (!tarea.evidencia) return {};
-      try { return JSON.parse(tarea.evidencia); } catch { return {}; }
+      if (!baseRaw) return {};
+      try { return JSON.parse(baseRaw); } catch { return {}; }
     })();
+    if (referenciaTrim) base.referenciaAdjunta = referenciaTrim;
     if (texto) base[accion === 'rechazar' ? 'motivoRechazo' : 'comentarioResolucion'] = texto;
     base.resueltaPor = userNombre;
     base.resueltaPorId = userId;
@@ -1826,80 +1955,93 @@ export async function resolverTareaAsociada(input: {
   // de evidencia.resolucionesPorPrueba, y actualizamos la prueba individual.
   // La tarea solo se cierra cuando TODAS las pruebas estan resueltas.
   const resolverEnBatch = async (nuevoEstatusPrueba: 'arte_aprobado' | 'rechazada'): Promise<{ tareaId: number; nuevoEstatus: string }> => {
-    const evidenciaActual: Record<string, unknown> = (() => {
-      if (!tarea.evidencia) return {};
-      try { return JSON.parse(tarea.evidencia) as Record<string, unknown>; } catch { return {}; }
-    })();
-    const resoluciones: Record<string, unknown> = typeof evidenciaActual.resolucionesPorPrueba === 'object' && evidenciaActual.resolucionesPorPrueba
-      ? (evidenciaActual.resolucionesPorPrueba as Record<string, unknown>)
-      : {};
-    resoluciones[String(pruebaIdAccion)] = {
-      accion,
-      comentario: (comentario || '').trim() || null,
-      archivoAdjunto: archivo_adjunto || null,
-      enlaceAdjunto: enlace_adjunto || null,
-      resueltaPor: userNombre,
-      resueltaPorId: userId,
-      resueltaAt: now.toISOString(),
-    };
-    evidenciaActual.resolucionesPorPrueba = resoluciones;
+    // Jos 2026-12-30 (tickets Diseño): TODO O NADA. El cambio del arte, su
+    // registro en la tarea y, si era el último, el cierre de la tarea van en
+    // una sola transacción con la tarea bloqueada. Antes eran pasos sueltos: si
+    // algo fallaba a la mitad o dos personas resolvían la misma tarea al mismo
+    // tiempo, el arte quedaba resuelto sin registrarse y la tarea se quedaba
+    // Pendiente ("en el limbo"). Un reintento ya no falla en el arte que sí se
+    // había guardado: solo registra la resolución que faltaba.
+    const archivoReemplazo = (archivo_adjunto || '').trim() || undefined;
+    const referencia = (referencia_adjunto || '').trim() || undefined;
+    const r = await prisma.$transaction(async (tx) => {
+      const filas = await tx.$queryRaw<{ estatus: string | null; evidencia: string | null }[]>`SELECT estatus, evidencia FROM tareas WHERE id = ${tareaId} FOR UPDATE`;
+      if (filas.length === 0) throw new Error('Tarea no encontrada');
+      const estatusPrevio = filas[0].estatus || '';
+      const evidenciaActual: Record<string, unknown> = (() => {
+        if (!filas[0].evidencia) return {};
+        try { return JSON.parse(filas[0].evidencia) as Record<string, unknown>; } catch { return {}; }
+      })();
+      const resoluciones: Record<string, unknown> = typeof evidenciaActual.resolucionesPorPrueba === 'object' && evidenciaActual.resolucionesPorPrueba
+        ? (evidenciaActual.resolucionesPorPrueba as Record<string, unknown>)
+        : {};
+      resoluciones[String(pruebaIdAccion)] = {
+        accion,
+        comentario: (comentario || '').trim() || null,
+        archivoAdjunto: archivo_adjunto || null,
+        enlaceAdjunto: enlace_adjunto || null,
+        referenciaAdjunta: referencia || null,
+        resueltaPor: userNombre,
+        resueltaPorId: userId,
+        resueltaAt: now.toISOString(),
+      };
+      evidenciaActual.resolucionesPorPrueba = resoluciones;
 
-    // Jos 2026-11-27: "reemplazar" en vez de "adjuntar" — si Diseño sube
-    // archivo en la aprobacion/rechazo, ese REEMPLAZA al arte original de la
-    // prueba. Asi en biblioteca_artes (RA aprobada) solo queda el archivo
-    // reemplazado, no el original + el nuevo juntos (comportamiento anterior).
-    const archivoReemplazo = (archivo_adjunto || '').trim();
-    if (archivoReemplazo) {
-      try {
-        await prisma.pruebas_color.update({
-          where: { id: pruebaIdAccion },
-          data: { archivo: archivoReemplazo },
+      // Jos 2026-11-27: el archivo que sube Diseño REEMPLAZA al arte original.
+      // Jos 2026-12-30: la referencia NO reemplaza, se guarda aparte.
+      const transicion = await transicionarPruebaTx(tx, pruebaIdAccion, nuevoEstatusPrueba, { archivo: archivoReemplazo, referencia });
+
+      const pruebas = await tx.pruebas_color.findMany({
+        where: { id: { in: pruebaIdsBatch! }, deleted_at: null },
+      });
+      const pendientes = pruebas.filter(p => p.estatus === 'revision_artes' || p.estatus === 'solicitada');
+      const seCierraAhora = pendientes.length === 0 && ESTATUS_REVISION_ABIERTA.includes(estatusPrevio);
+      if (!seCierraAhora) {
+        // Aún hay pendientes (o la tarea ya estaba cerrada): solo se registra.
+        await tx.tareas.update({
+          where: { id: tareaId },
+          data: { evidencia: JSON.stringify(evidenciaActual) },
         });
+        return { cerrada: false, pendientes: pendientes.length, estatusPrevio, pruebas, resoluciones, transicion, estatusFinal: '' };
+      }
+      // Todas resueltas: si al menos 1 rechazada -> Rechazado; si no -> Atendido.
+      const estatusFinal = pruebas.some(p => p.estatus === 'rechazada') ? 'Rechazado' : 'Atendido';
+      await tx.tareas.update({
+        where: { id: tareaId },
+        data: {
+          estatus: estatusFinal,
+          fecha_fin: now,
+          evidencia: JSON.stringify(evidenciaActual),
+        },
+      });
+      return { cerrada: true, pendientes: 0, estatusPrevio, pruebas, resoluciones, transicion, estatusFinal };
+    }, { maxWait: 10000, timeout: 20000 });
+
+    if (r.transicion.cambio) {
+      try {
+        await registrarHistorialEstatusPrueba(r.transicion.prueba, r.transicion.antes, nuevoEstatusPrueba, userId, userNombre, comentario);
       } catch (e) {
-        console.error('[pruebasColor.resolverEnBatch] reemplazo de archivo falló:', e);
+        console.error('[pruebasColor.resolverEnBatch] historial falló:', e);
       }
     }
 
-    // 1) Actualizar la prueba especifica (arte_aprobado o rechazada).
-    // Jos 2026-11-27: diferimos los side-effects (Seguimiento, vincular
-    // biblioteca, notificar) hasta que TODAS las pruebas del batch esten
-    // resueltas. Asi no aparecen tareas de Seguimiento ni artes en
-    // biblioteca mientras otras pruebas del mismo batch siguen pendientes.
-    await actualizarEstatusPruebaColor({
-      pruebaId: pruebaIdAccion,
-      nuevoEstatus: nuevoEstatusPrueba,
-      userId,
-      userNombre,
-      comentario,
-      archivo_adjunto,
-      enlace_adjunto,
-      diferirHooks: true,
-    });
-
-    // 2) Verificar si quedan pruebas pendientes (revision_artes/solicitada).
-    const pruebas = await prisma.pruebas_color.findMany({
-      where: { id: { in: pruebaIdsBatch! }, deleted_at: null },
-    });
-    const pendientes = pruebas.filter(p => p.estatus === 'revision_artes' || p.estatus === 'solicitada');
-
-    if (pendientes.length > 0) {
-      // Aun hay pendientes: solo guardar evidencia, tarea sigue Pendiente.
-      await prisma.tareas.update({
-        where: { id: tareaId },
-        data: { evidencia: JSON.stringify(evidenciaActual) },
-      });
-      return { tareaId, nuevoEstatus: `Pendiente (${pendientes.length} por resolver)` };
+    if (!r.cerrada) {
+      const estatusTarea = r.pendientes > 0 ? 'Pendiente' : (r.estatusPrevio || 'Pendiente');
+      emitirTareaRevisionActualizada(tareaId, estatusTarea);
+      return { tareaId, nuevoEstatus: r.pendientes > 0 ? `Pendiente (${r.pendientes} por resolver)` : estatusTarea };
     }
 
     // Jos 2026-11-27: todas las pruebas ya están resueltas. Disparamos los
-    // side-effects (cerrar Revisión, vincular RA a biblioteca, emit socket)
-    // con skipTareasAgregadas=true porque las tareas Seguimiento/Prueba de
-    // Color se crean AGRUPADAS por estatus al final, no 1-a-1.
-    for (const p of pruebas) {
-      const resPrueba = (resoluciones[String(p.id)] as Record<string, unknown> | undefined) || undefined;
+    // side-effects (vincular RA a biblioteca, emit socket) con
+    // skipTareasAgregadas=true porque las tareas Seguimiento/Prueba de Color
+    // se crean AGRUPADAS por estatus. Jos 2026-12-30: ya fuera de la
+    // transacción y solo una vez (cuando la tarea se cierra en esta llamada).
+    for (const p of r.pruebas) {
+      const resPrueba = (r.resoluciones[String(p.id)] as Record<string, unknown> | undefined) || undefined;
       const comentarioPrueba = typeof resPrueba?.comentario === 'string' ? resPrueba.comentario as string : undefined;
       const archivoAdjPrueba = typeof resPrueba?.archivoAdjunto === 'string' ? resPrueba.archivoAdjunto as string : null;
       const enlaceAdjPrueba = typeof resPrueba?.enlaceAdjunto === 'string' ? resPrueba.enlaceAdjunto as string : null;
+      const referenciaPrueba = typeof resPrueba?.referenciaAdjunta === 'string' ? resPrueba.referenciaAdjunta as string : null;
       try {
         await aplicarHooksEstatus(p, p.estatus as EstatusPruebaColor, {
           userId,
@@ -1907,6 +2049,7 @@ export async function resolverTareaAsociada(input: {
           comentario: comentarioPrueba,
           archivo_adjunto: archivoAdjPrueba,
           enlace_adjunto: enlaceAdjPrueba,
+          referencia_adjunto: referenciaPrueba,
           skipTareasAgregadas: true,
         });
       } catch (e) {
@@ -1914,20 +2057,14 @@ export async function resolverTareaAsociada(input: {
       }
     }
 
-    // Jos 2026-11-27: crear las tareas AGRUPADAS por resolución.
     // Jos 2026-12-04: UNA sola tarea Seguimiento (todos los aprobados) y UNA
-    // sola Corrección (todos los rechazados), aunque las pruebas pertenezcan
-    // a múltiples carpetas. Antes (Fase 5) se creaba una por carpeta y eso
-    // fragmentaba la bandeja: Jos pedía unificar como en el flujo normal de
-    // Revisión de artes. La info de carpetas se preserva en contenido.carpetas
-    // y en cada arte (carpetaId) para que el front muestre la sección por
-    // carpeta dentro de la misma tarea.
-    const aprobadas = pruebas.filter(p => p.estatus === 'arte_aprobado' || p.estatus === 'aprobada');
-    const rechazadas = pruebas.filter(p => p.estatus === 'rechazada');
+    // sola Corrección (todos los rechazados), aunque sean varias carpetas.
+    const aprobadas = r.pruebas.filter(p => p.estatus === 'arte_aprobado' || p.estatus === 'aprobada');
+    const rechazadas = r.pruebas.filter(p => p.estatus === 'rechazada');
 
     if (aprobadas.length > 0) {
       try {
-        await crearTareaSeguimientoAgrupada(aprobadas, userNombre, resoluciones);
+        await crearTareaSeguimientoAgrupada(aprobadas, userNombre, r.resoluciones);
       } catch (e) {
         console.error('[pruebasColor.resolverEnBatch] Seguimiento agrupado falló:', e);
       }
@@ -1935,93 +2072,68 @@ export async function resolverTareaAsociada(input: {
 
     if (rechazadas.length > 0) {
       try {
-        await crearTareaRechazoAgrupada(rechazadas, userNombre, userId, resoluciones);
+        await crearTareaRechazoAgrupada(rechazadas, userNombre, userId, r.resoluciones);
       } catch (e) {
         console.error('[pruebasColor.resolverEnBatch] Rechazo agrupado falló:', e);
       }
     }
 
-    // Todas resueltas: si al menos 1 rechazada -> Rechazado; si no -> Atendido.
-    const algunaRechazada = pruebas.some(p => p.estatus === 'rechazada');
-    const estatusFinal = algunaRechazada ? 'Rechazado' : 'Atendido';
-    await prisma.tareas.update({
-      where: { id: tareaId },
-      data: {
-        estatus: estatusFinal,
-        fecha_fin: now,
-        evidencia: JSON.stringify(evidenciaActual),
-      },
-    });
-    return { tareaId, nuevoEstatus: estatusFinal };
+    emitirTareaRevisionActualizada(tareaId, r.estatusFinal);
+    return { tareaId, nuevoEstatus: r.estatusFinal };
   };
 
-  // Jos 2026-11-27: "reemplazar" en vez de "adjuntar" — si Diseno sube
-  // archivo en la aprobacion/rechazo individual, ese REEMPLAZA al arte
-  // original (mismo comportamiento que en batch).
-  const aplicarReemplazoSiHay = async () => {
-    const archivoReemplazo = (archivo_adjunto || '').trim();
-    if (!archivoReemplazo) return;
-    try {
-      await prisma.pruebas_color.update({
-        where: { id: pruebaId },
-        data: { archivo: archivoReemplazo },
+  if ((accion === 'aprobar' || accion === 'rechazar') && tarea.tipo === 'Revisión de artes') {
+    const nuevoEstatusPrueba: 'arte_aprobado' | 'rechazada' = accion === 'aprobar' ? 'arte_aprobado' : 'rechazada';
+    if (esBatch) return resolverEnBatch(nuevoEstatusPrueba);
+    const estatusTarea = accion === 'aprobar' ? 'Atendido' : 'Rechazado';
+    // Jos 2026-11-27: el archivo que sube Diseño REEMPLAZA al arte original.
+    // Jos 2026-12-30: la referencia se guarda aparte (no reemplaza).
+    const archivoReemplazo = (archivo_adjunto || '').trim() || undefined;
+    const referencia = (referencia_adjunto || '').trim() || undefined;
+    // Jos 2026-12-30 (tickets Diseño): TODO O NADA. Antes la tarea se cerraba
+    // primero y luego se cambiaba el arte; si eso fallaba quedaba la tarea
+    // cerrada con el arte pendiente.
+    const r = await prisma.$transaction(async (tx) => {
+      const filas = await tx.$queryRaw<{ estatus: string | null; evidencia: string | null }[]>`SELECT estatus, evidencia FROM tareas WHERE id = ${tareaId} FOR UPDATE`;
+      if (filas.length === 0) throw new Error('Tarea no encontrada');
+      const transicion = await transicionarPruebaTx(tx, pruebaId, nuevoEstatusPrueba, { archivo: archivoReemplazo, referencia });
+      const evidenciaNueva = buildEvidenciaConComentario(filas[0].evidencia);
+      await tx.tareas.update({
+        where: { id: tareaId },
+        data: {
+          estatus: estatusTarea,
+          fecha_fin: now,
+          ...(evidenciaNueva ? { evidencia: evidenciaNueva } : {}),
+        },
       });
-    } catch (e) {
-      console.error('[pruebasColor.resolverTareaAsociada] reemplazo de archivo falló:', e);
+      return { transicion };
+    }, { maxWait: 10000, timeout: 20000 });
+
+    // Fuera de la transacción y solo si el arte cambió en esta llamada (un
+    // reintento no duplica el Seguimiento ni el aviso de rechazo).
+    if (r.transicion.cambio) {
+      try {
+        await registrarHistorialEstatusPrueba(r.transicion.prueba, r.transicion.antes, nuevoEstatusPrueba, userId, userNombre, comentario);
+      } catch (e) {
+        console.error('[pruebasColor.resolverTareaAsociada] historial falló:', e);
+      }
+      try {
+        // Jos 2026-10-29: en Revision Anticipada la aprobacion tambien lleva
+        // motivo + archivo + enlace; se propagan a la tarea Seguimiento.
+        await aplicarHooksEstatus(r.transicion.prueba, nuevoEstatusPrueba, {
+          userId,
+          userNombre,
+          comentario,
+          archivo_adjunto,
+          enlace_adjunto,
+          referencia_adjunto: referencia || null,
+        });
+      } catch (e) {
+        console.error('[pruebasColor.resolverTareaAsociada] hooks fallaron:', e);
+      }
     }
-  };
-
-  if (accion === 'aprobar' && tarea.tipo === 'Revisión de artes') {
-    if (esBatch) return resolverEnBatch('arte_aprobado');
-    // Flujo individual (hoy): marcar la tarea Atendido y transicionar la
-    // prueba al estado arte_aprobado (que a su vez crea tarea Seguimiento).
-    const evidenciaNueva = buildEvidenciaConComentario();
-    await prisma.tareas.update({
-      where: { id: tareaId },
-      data: {
-        estatus: 'Atendido',
-        fecha_fin: now,
-        ...(evidenciaNueva ? { evidencia: evidenciaNueva } : {}),
-      },
-    });
-    await aplicarReemplazoSiHay();
-    await actualizarEstatusPruebaColor({
-      pruebaId,
-      nuevoEstatus: 'arte_aprobado',
-      userId,
-      userNombre,
-      comentario,
-      // Jos 2026-10-29: en Revision Anticipada la aprobacion tambien lleva
-      // motivo + archivo + enlace (modal igual al rechazo). Se propagan al
-      // historial y a la tarea Seguimiento para que el analista los vea.
-      archivo_adjunto,
-      enlace_adjunto,
-    });
-    return { tareaId, nuevoEstatus: 'Atendido' };
-  }
-
-  if (accion === 'rechazar' && tarea.tipo === 'Revisión de artes') {
-    if (esBatch) return resolverEnBatch('rechazada');
-    const evidenciaNueva = buildEvidenciaConComentario();
-    await prisma.tareas.update({
-      where: { id: tareaId },
-      data: {
-        estatus: 'Rechazado',
-        fecha_fin: now,
-        ...(evidenciaNueva ? { evidencia: evidenciaNueva } : {}),
-      },
-    });
-    await aplicarReemplazoSiHay();
-    await actualizarEstatusPruebaColor({
-      pruebaId,
-      nuevoEstatus: 'rechazada',
-      userId,
-      userNombre,
-      comentario,
-      archivo_adjunto,
-      enlace_adjunto,
-    });
-    return { tareaId, nuevoEstatus: 'Rechazado' };
+    emitirTareaRevisionActualizada(tareaId, estatusTarea);
+    return { tareaId, nuevoEstatus: estatusTarea };
   }
 
   if (accion === 'finalizar' && tarea.tipo === 'Seguimiento Prueba de color') {
@@ -2036,6 +2148,7 @@ export async function resolverTareaAsociada(input: {
       userId,
       userNombre,
     );
+    emitirTareaRevisionActualizada(tareaId, 'Atendido');
     return { tareaId, nuevoEstatus: 'Atendido' };
   }
 
