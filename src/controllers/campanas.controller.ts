@@ -12616,6 +12616,18 @@ export class CampanasController {
           bfBonifByGrupoBulk[parseInt(item.data.grupo_rt_bf)] = parseFloat(item.data.bonificacion || '0') || 0;
         }
       }
+      // Bonificadas ACTUALES (BD) de esas BF: si el lote solo cambia la BF (p. ej.
+      // 26+1 → 26+2), la RT no cambia ningún campo propio pero su total de caras sí,
+      // y el tabulador DG/DCM se evalúa sobre el total (feedback Jos 2026-12-30).
+      const bfBonifDbByGrupoBulk: Record<number, number> = {};
+      const gruposBfLote = Object.keys(bfBonifByGrupoBulk).map(Number);
+      if (gruposBfLote.length > 0) {
+        const bfDb = await prisma.solicitudCaras.findMany({
+          where: { grupo_rt_bf: { in: gruposBfLote }, OR: [{ articulo: { startsWith: 'BF' } }, { articulo: { startsWith: 'CF' } }] },
+          select: { grupo_rt_bf: true, bonificacion: true },
+        });
+        for (const b of bfDb) if (b.grupo_rt_bf != null) bfBonifDbByGrupoBulk[b.grupo_rt_bf] = Number(b.bonificacion) || 0;
+      }
 
       // Run all updates in a single transaction.
       // Timeout extendido: con grupos masivos puede iterar 10+ caras,
@@ -12654,7 +12666,13 @@ export class CampanasController {
           // Decimales con toFixed(2) para evitar falsos positivos por precisión float.
           const decimalEqB = (a: unknown, b: unknown) =>
             parseFloat(String(a)).toFixed(2) === Number(b).toFixed(2);
+          const grupoBfBk = currentCara?.grupo_rt_bf ?? null;
+          const artActualBk = ((data.articulo || currentCara?.articulo) || '').toUpperCase();
+          const bfDeLaRtCambio = grupoBfBk != null && !artActualBk.startsWith('BF') && !artActualBk.startsWith('CF')
+            && bfBonifByGrupoBulk[grupoBfBk] !== undefined
+            && bfBonifByGrupoBulk[grupoBfBk] !== (bfBonifDbByGrupoBulk[grupoBfBk] ?? 0);
           const authFieldsChanged = currentCara && (
+            bfDeLaRtCambio ||
             (data.caras !== undefined && parseInt(data.caras) !== currentCara.caras) ||
             (data.bonificacion !== undefined && !decimalEqB(data.bonificacion, currentCara.bonificacion)) ||
             (data.tarifa_publica !== undefined && !decimalEqB(data.tarifa_publica, currentCara.tarifa_publica)) ||
